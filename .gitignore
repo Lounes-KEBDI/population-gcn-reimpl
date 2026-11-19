@@ -1,0 +1,25 @@
+# Données ABIDE : trop lourdes, et ce ne sont pas nos fichiers
+data/
+
+# Fichiers personnels, gardés hors de git
+points_flous_parisot2017.tex
+CLAUDE.md
+
+# Environnement virtuel créé par uv (il se recrée avec `uv sync`)
+.venv/
+
+# Fichiers que Python crée tout seul quand il exécute du code
+__pycache__/
+*.py[cod]
+
+# Caches créés par les outils (pytest pour les tests, Jupyter pour les notebooks)
+.pytest_cache/
+.ipynb_checkpoints/
+
+# Réglages d'éditeur, propres à ta machine (VS Code, PyCharm)
+.vscode/
+.idea/
+
+# Fichiers cachés que macOS crée tout seul (Finder)
+.DS_Store
+._*
