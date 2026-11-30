@@ -4,6 +4,8 @@ data/
 # Fichiers personnels, gardés hors de git
 points_flous_parisot2017.tex
 CLAUDE.md
+# Scripts de diagnostic, jamais versionnés
+checks/
 
 # Environnement virtuel créé par uv (il se recrée avec `uv sync`)
 .venv/

@@ -6,8 +6,8 @@ from src.datasets.abide import load_abide
 from src.features import compute_features, select_features
 
 
-def ridge_baseline(X_sel, y, train_idx, test_idx):
-    clf = RidgeClassifier()
+def ridge_baseline(X_sel, y, train_idx, test_idx, alpha=1.0):
+    clf = RidgeClassifier(alpha=alpha)
     clf.fit(X_sel[train_idx], y[train_idx])
 
     y_pred = clf.predict(X_sel[test_idx])
@@ -18,6 +18,32 @@ def ridge_baseline(X_sel, y, train_idx, test_idx):
 
     return acc, auc
 
+def ridge_tuned(X, X_sel, y, train_idx, test_idx, augment=None):
+    alphas = np.logspace(-5, 5, 21)
+    scores = np.zeros((5, 21))
+
+    for i, (part_train, part_val) in enumerate(StratifiedKFold(5).split(X[train_idx], y[train_idx])):
+        part_train = train_idx[part_train]
+        part_val = train_idx[part_val]
+        X_part = select_features(X, y, part_train)
+        if augment :
+            X_part = augment(X_part)
+
+        for j, alpha in enumerate(alphas):
+            clf = RidgeClassifier(alpha=alpha)
+            clf.fit(X_part[part_train], y[part_train])
+
+            scores[i,j] = clf.score(X_part[part_val], y[part_val])
+
+    alpha_best = alphas[np.argmax(scores.mean(axis=0))]
+
+    if augment:
+        X_final = augment(X_sel)
+    else :
+        X_final = X_sel
+    acc, auc = ridge_baseline(X_final, y, train_idx, test_idx, alpha=alpha_best)
+
+    return acc, auc, alpha_best
 
 if __name__ == "__main__":
 
