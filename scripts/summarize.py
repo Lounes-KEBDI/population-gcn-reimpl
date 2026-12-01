@@ -1,7 +1,18 @@
+import numpy as np
 import pandas as pd
-from scipy.stats import wilcoxon
+from scipy import stats
 
 REF = "E1_gcn_population"
+K = 10  # nombre de folds
+
+
+def t_test_corrige(a, b):
+    """t-test apparié corrigé de Nadeau & Bengio (2003). a, b : forme (10,), une valeur par fold.
+    La correction 1/(K-1) = n_test/n_train tient compte des folds qui partagent leurs sujets d'entraînement."""
+    diff = a - b                                         # forme (10,)
+    s2 = np.var(diff, ddof=1)                            # divise par K − 1
+    t = diff.mean() / np.sqrt((1 / K + 1 / (K - 1)) * s2)
+    return 2 * stats.t.sf(abs(t), df=K - 1)              # loi de Student à K − 1 = 9 degrés de liberté, bilatéral
 
 
 if __name__ == "__main__":
@@ -11,7 +22,7 @@ if __name__ == "__main__":
     par_fold = df.groupby(["experiment", "fold"], as_index=False).agg(
         acc=("acc", "mean"), auc=("auc", "mean"), n_test=("n_test", "first"))
 
-    # Trié par fold : Wilcoxon apparie le fold 1 avec le fold 1, etc.
+    # Trié par fold : le test apparie le fold 1 avec le fold 1, etc.
     ref = par_fold[par_fold["experiment"] == REF].sort_values("fold")
 
     resume = []
@@ -23,8 +34,8 @@ if __name__ == "__main__":
         auc_moy, auc_std = d["auc"].mean(), d["auc"].std()
 
         if nom != REF:
-            p_acc = wilcoxon(d["acc"].to_numpy(), ref["acc"].to_numpy()).pvalue
-            p_auc = wilcoxon(d["auc"].to_numpy(), ref["auc"].to_numpy()).pvalue
+            p_acc = t_test_corrige(d["acc"].to_numpy(), ref["acc"].to_numpy())
+            p_auc = t_test_corrige(d["auc"].to_numpy(), ref["auc"].to_numpy())
         else:
             p_acc = p_auc = None
 

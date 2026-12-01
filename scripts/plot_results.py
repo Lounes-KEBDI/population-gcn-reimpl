@@ -1,57 +1,83 @@
-import numpy as np
+import pandas as pd
 import matplotlib
-matplotlib.use("Agg")  # dessine dans un fichier, sans ouvrir de fenêtre
+matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+from matplotlib.lines import Line2D
+from matplotlib.patches import Patch
 
-# Couleurs : texte, boîtes, grille, et le point rouge de la moyenne (comme la Fig. 2)
+plt.rcParams.update({"pdf.fonttype": 42, "font.size": 8})
+
 ENCRE = "#0b0b0b"
 ENCRE_2 = "#52514e"
-BOITE = "#e8e7e3"
 GRILLE = "#d9d8d4"
 ROUGE = "#e34948"
+COULEURS = {"GCN": "#a8cbf3", "Ridge": "#fbc7ac"}
+
+EXPERIENCES = [
+    ("E1_gcn_population", "E1\npop.\ngraph", "GCN"),
+    ("E2_gcn_random", "E2\nrandom\ngraph", "GCN"),
+    ("E3_ridge", "E3\ndefault\nα", "Ridge"),
+    ("E4_ridge_tuned", "E4\ntuned\nα", "Ridge"),
+    ("E5_gcn_no_graph", "E5\nno\ngraph", "GCN"),
+    ("E6_ridge_site_sex", "E6\n+ site,\nsex", "Ridge"),
+    ("E7_ridge_site_mean", "E7\n+ site\nmean", "Ridge"),
+]
 
 
-def boxplots(ax, valeurs, noms, titre, ylabel):
-    ax.boxplot(
-        valeurs, tick_labels=noms, widths=0.5, patch_artist=True,
-        boxprops=dict(facecolor=BOITE, edgecolor=ENCRE_2, linewidth=1),
-        whiskerprops=dict(color=ENCRE_2, linewidth=1),
-        capprops=dict(color=ENCRE_2, linewidth=1),
-        medianprops=dict(color=ENCRE, linewidth=2),
-        flierprops=dict(marker="o", markersize=5, markerfacecolor="none", markeredgecolor=ENCRE_2),
+def par_fold(df, experience, metrique):
+    d = df[df["experiment"] == experience]
+    return d.groupby("fold")[metrique].mean().sort_index().to_numpy()
+
+
+def boxplots(ax, valeurs, noms, couleurs, titre, ylabel):
+    boites = ax.boxplot(
+        valeurs, tick_labels=noms, widths=0.6, patch_artist=True,
+        boxprops=dict(edgecolor=ENCRE_2, linewidth=0.8),
+        whiskerprops=dict(color=ENCRE_2, linewidth=0.8),
+        capprops=dict(color=ENCRE_2, linewidth=0.8),
+        medianprops=dict(color=ENCRE, linewidth=1.5),
+        flierprops=dict(marker="o", markersize=3.5, markerfacecolor="none", markeredgecolor=ENCRE_2),
     )
+    for boite, couleur in zip(boites["boxes"], couleurs):
+        boite.set_facecolor(couleur)
     moyennes = [v.mean() for v in valeurs]
-    ax.plot(range(1, len(valeurs) + 1), moyennes, "o", color=ROUGE, markersize=8,
-            markeredgecolor="white", markeredgewidth=1.5, label="moyenne des 10 folds", zorder=3)
+    ax.plot(range(1, len(valeurs) + 1), moyennes, "o", color=ROUGE, markersize=5,
+            markeredgecolor="white", markeredgewidth=0.8, zorder=3)
     ax.set_title(titre, color=ENCRE, loc="left")
     ax.set_ylabel(ylabel, color=ENCRE_2)
-    ax.grid(axis="y", color=GRILLE, linewidth=0.8)
+    ax.grid(axis="y", color=GRILLE, linewidth=0.6)
     ax.set_axisbelow(True)
     for cote in ("top", "right"):
         ax.spines[cote].set_visible(False)
     for cote in ("left", "bottom"):
         ax.spines[cote].set_color(ENCRE_2)
     ax.tick_params(colors=ENCRE_2)
+    ax.tick_params(axis="x", labelsize=7)
 
 
 if __name__ == "__main__":
-    r = np.load("results/abide.npz")
+    df = pd.read_csv("results/results.csv")
 
-    # Une valeur par fold, forme (10,). Pour les GCN, c'est la moyenne des 10 graines
-    # (axis=1). Chaque boîte résume donc 10 valeurs.
-    noms = ["GCN\n(graphe de population)", "GCN\n(graphe aléatoire)", "Ridge\n(sans graphe)"]
-    acc = [r["acc_gcn"].mean(axis=1), r["acc_rand"].mean(axis=1), r["acc_ridge"]]
-    auc = [r["auc_gcn"].mean(axis=1), r["auc_rand"].mean(axis=1), r["auc_ridge"]]
+    noms = [e[1] for e in EXPERIENCES]
+    couleurs = [COULEURS[e[2]] for e in EXPERIENCES]
+    acc = [par_fold(df, e[0], "acc") for e in EXPERIENCES]
+    auc = [par_fold(df, e[0], "auc") for e in EXPERIENCES]
 
-    fig, (ax_acc, ax_auc) = plt.subplots(1, 2, figsize=(11, 5))
-    boxplots(ax_acc, acc, noms, "(a) ABIDE : accuracy", "Accuracy par fold")
-    boxplots(ax_auc, auc, noms, "(b) ABIDE : AUC", "AUC par fold")
-    # Une seule légende pour les deux graphiques, en haut, hors des données
-    fig.legend(*ax_acc.get_legend_handles_labels(), loc="upper center", frameon=False,
-               labelcolor=ENCRE_2)
-    fig.tight_layout(rect=(0, 0, 1, 0.93))
+    fig, (ax_acc, ax_auc) = plt.subplots(1, 2, figsize=(7, 3))
+    boxplots(ax_acc, acc, noms, couleurs, "(a) ABIDE accuracy", "Accuracy per fold")
+    boxplots(ax_auc, auc, noms, couleurs, "(b) ABIDE AUC", "AUC per fold")
+
+    legende = [
+        Patch(facecolor=COULEURS["GCN"], edgecolor=ENCRE_2, label="GCN"),
+        Patch(facecolor=COULEURS["Ridge"], edgecolor=ENCRE_2, label="Ridge classifier"),
+        Line2D([], [], marker="o", linestyle="none", color=ROUGE, markersize=5,
+               markeredgecolor="white", label="Mean over the 10 folds"),
+    ]
+    fig.legend(handles=legende, loc="upper center", ncol=3, frameon=False, labelcolor=ENCRE_2)
+    fig.tight_layout(rect=(0, 0, 1, 0.92))
+    fig.savefig("results/fig2_abide.pdf", metadata={"CreationDate": None})
     fig.savefig("results/fig2_abide.png", dpi=200)
 
-    for nom, a, b in zip(noms, acc, auc):
-        print(f"{nom.replace(chr(10), ' '):28s} : accuracy moyenne {a.mean():.4f} | AUC moyenne {b.mean():.4f}")
-    print("Figure sauvegardée : results/fig2_abide.png")
+    for e, a, b in zip(EXPERIENCES, acc, auc):
+        print(f"{e[0]:20s} : accuracy moyenne {a.mean():.4f} | AUC moyenne {b.mean():.4f}")
+    print("Figure sauvegardée : results/fig2_abide.pdf et results/fig2_abide.png")
