@@ -1,0 +1,49 @@
+---
+config:
+  look: classic
+  theme: base
+  themeVariables:
+    fontFamily: "Helvetica, Arial, sans-serif"
+    fontSize: "14px"
+    lineColor: "#52514e"
+    clusterBkg: "#ffffff"
+    clusterBorder: "#52514e"
+  flowchart:
+    wrappingWidth: 350
+    padding: 6
+    nodeSpacing: 20
+    rankSpacing: 25
+    diagramPadding: 4
+---
+flowchart LR
+    %% Schéma du pipeline (Fig. 1 du rapport), écrit en Mermaid.
+    %% Ce fichier ne s'exécute pas avec Python : il se dessine sur https://mermaid.live
+    %% 1. Ouvrir https://mermaid.live et remplacer tout le code de l'éditeur (à gauche) par TOUT ce fichier.
+    %%    Le bloc entre les deux lignes --- doit rester tout en haut : c'est la configuration.
+    %% 2. Télécharger le PDF (et le PNG) avec les boutons du site.
+    %% 3. Les renommer et les ranger ici, dans results/ : fig1_pipeline.pdf et fig1_pipeline.png.
+    %% 4. Dans le LaTeX : utiliser le PDF (vectoriel), dans un figure* (pleine largeur de la page).
+    %%    Le texte y fait alors environ 6,3 pt. Le SVG ne sert pas : son texte est en HTML, que LaTeX n'affiche pas.
+
+    DATA("<b>Data</b><br>ABIDE rs-fMRI<br>871 subjects<br>T × 111 each")
+    CONN("<b>Connectivity</b><br>correlation<br>+ arctanh<br>871 × 6105")
+
+    subgraph CV["repeated for each of the 10 folds"]
+        SEL("<b>Selection</b><br>RFE (ridge)<br>train only<br>871 × 2000")
+        GRAPHE("<b>Graph</b><br>similarity ×<br>sex, site match<br>871 × 871<br><i>E2: random graph</i>")
+        CHEB("<b>Chebyshev</b><br>rescaled<br>Laplacian<br>polynomials<br>of order 0–3<br>4 × 871 × 871<br><i>E5: no graph</i>")
+        GCN("<b>GCN</b><br>input: selected<br>features<br>2 ChebConv<br>2000 → 16 → 2<br>871 × 2")
+        PRED("<b>Prediction</b><br>ASD / control<br>test subjects<br>acc., AUC")
+        RIDGE("<b>Ridge</b><br>on selected<br>features<br>E3: α = 1<br>E4: tuned α<br>E6: E4 + site, sex<br>E7: E4 + the site<br>mean of each feature")
+    end
+
+    DATA --> CONN --> SEL --> GRAPHE --> CHEB --> GCN --> PRED
+    SEL -..-> RIDGE -..-> PRED
+
+    classDef neutre fill:#efeeea,stroke:#52514e,color:#0b0b0b
+    classDef bleu fill:#a8cbf3,stroke:#52514e,color:#0b0b0b
+    classDef orange fill:#fbc7ac,stroke:#52514e,color:#0b0b0b
+    class DATA,CONN,SEL,PRED neutre
+    class GRAPHE,CHEB,GCN bleu
+    class RIDGE orange
+    style CV fill:#ffffff,stroke:#52514e,stroke-dasharray:5 5
