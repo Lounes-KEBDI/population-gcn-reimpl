@@ -1,0 +1,295 @@
+\documentclass[sigconf,nonacm]{acmart}
+
+\usepackage[french]{babel}
+
+\newcommand{\Lt}{\tilde{L}}
+\newcommand{\R}{\mathbb{R}}
+\newcommand{\question}[2]{\par\medskip\noindent\textbf{#1~— #2}\par\nopagebreak[4]}
+\newcommand{\etape}[1]{\par\noindent\textit{#1.}~}
+
+\settopmatter{printacmref=false}
+\pagestyle{plain}
+\setlength{\emergencystretch}{3em}
+
+\begin{document}
+
+\title{Les graphes de population font-ils vraiment la différence~?}
+\subtitle{Reproduction et analyse critique de Parisot et al.\ (2017) sur ABIDE}
+
+\author{Lounes Kebdi}
+\affiliation{%
+  \institution{Université Paris-Saclay, master MVA, cours \emph{Geometric Data Analysis}}
+  \country{France}}
+\author{Lubin Longuépée}
+\affiliation{%
+  \institution{ENS Paris-Saclay, master MVA, cours \emph{Geometric Data Analysis}}
+  \country{France}}
+
+\begin{abstract}
+Dans leur article de 2017 présenté à la conférence MICCAI, Parisot et al. utilisent des réseaux de neurones sur graphe (GCN) pour prédire l'autisme à partir de données d'IRM fonctionnelle de repos. Leur approche consiste à organiser les sujets dans un \emph{graphe de population}. Les auteurs rapportent une exactitude de 69,5~\% sur 871 sujets issus de la base ABIDE, contre 66,8~\% pour la méthode qu'ils présentent comme l'état de l'art. Nous avons réimplémenté leur méthode en PyTorch et l'avons vérifiée par comparaison avec leur code. Nous obtenons une exactitude de 69,0~\%, et nos valeurs d'AUC diffèrent de moins de 0,01 de celles des auteurs pour les trois méthodes comparées dans l'article. Pour comprendre l'origine de l'amélioration constatée, nous avons mené quatre expériences de contrôle et appliqué un test statistique adapté à la validation croisée. Avec ce test, l'avantage annoncé par rapport au classifieur ridge n'est pas significatif. Un ridge bien paramétré atteint 68,2~\%, tandis qu'un réseau identique, mais sans graphe, obtient 67,1~\%, sans différence significative avec le GCN. Seul un graphe aléatoire donne une AUC inférieure, mais cet écart n'est plus significatif après une correction pour tests multiples. Rien ne démontre donc l'apport du graphe, bien que notre protocole ne permette de détecter que des écarts d'environ 4 points. La structure du graphe rend toutefois cet apport peu probable~: 75~\% des paires de sujets sont connectées, deux sujets sont toujours à deux sauts au plus l'un de l'autre, et les arêtes ne relient pas plus fréquemment deux sujets partageant le même diagnostic que le hasard.
+\end{abstract}
+
+\maketitle
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=\textwidth]{figures/fig1_pipeline.pdf}
+  \caption{Pipeline de l'article. Les boîtes grises sont communes au GCN et au ridge, les bleues propres au GCN. Une ligne pointillée montre le chemin menant au ridge, utilisé comme référence (E3) et comme base pour nos variantes E4, E6 et E7. Les lignes en italique indiquent les modifications apportées par E2 et E5. Les deux premières étapes sont calculées une seule fois, les suivantes à chacun des 10 plis (\emph{folds}).}
+  \label{fig:pipeline}
+\end{figure*}
+
+%======================================================================
+\section{Contexte et motivations}
+
+\subsection{Le problème}
+
+Le diagnostic du trouble du spectre de l'autisme (TSA) s'appuie actuellement sur l'analyse comportementale. Des \emph{biomarqueurs} issus du cerveau pourraient donc faciliter ce diagnostic. L'IRM fonctionnelle de repos (IRMf) est une source possible de tels marqueurs objectifs. Cette technique enregistre pendant quelques minutes l'activité de $R$ régions cérébrales. On représente ensuite chaque individu par sa \emph{matrice de connectivité}, qui synthétise les corrélations entre les signaux de ses différentes régions.
+
+La base ABIDE~\cite{dimartino2014} réunit des données pour 1112 participants, autistes ou contrôles, issus de multiples centres d'imagerie. Suivant Parisot et al.~\cite{parisot2017}, nous avons travaillé sur les 871 individus sélectionnés par Abraham et al.~\cite{abraham2017} après vérification de la qualité des données~: 403 sujets autistes et 468 contrôles provenant de 20 centres différents. Identifier les sujets autistes parmi eux représente un défi pour trois raisons. (i)~La dimension des données~: avec l'atlas de Harvard-Oxford ($R = 111$ régions), chaque individu est caractérisé par $111 \times 110 / 2 = 6105$ corrélations, pour seulement 871 sujets. (ii)~L'\emph{effet site}~: chaque centre utilise son propre équipement et protocole~; par exemple, la durée des enregistrements varie de 78 à 316 instants selon le centre. (iii)~Les différences entre autistes et contrôles restent subtiles~: choisir systématiquement «~contrôle~» permet d'atteindre 53,7~\% de bonnes réponses. Bien que l'article aborde également la base ADNI (maladie d'Alzheimer), nous nous concentrons sur ABIDE, la seule base couverte par le code public des auteurs.
+
+\subsection{Ce qui existait avant l'article}
+
+L'article se situe à mi-chemin entre deux familles de méthodes.
+
+\paragraph{Famille 1~: classer chaque sujet seul.} Abraham et al.~\cite{abraham2017} ont testé diverses approches sur les mêmes 871 sujets, toutes fondées sur un vecteur de connectivité par sujet (par exemple ses 6105 corrélations) et un classifieur linéaire. Leur meilleure performance, 66,8~\% (obtenue dans d'autres conditions, voir section~\ref{sec:limites-eval}), est retenue par l'article comme état de l'art. Parisot et al. soulignent que ces méthodes traitent chaque sujet isolément, sans exploiter les similarités entre individus. Selon eux, cela compliquerait la généralisation, surtout lorsque les données proviennent de protocoles variés.
+
+\paragraph{Famille 2~: relier les sujets dans un graphe.} D'autres méthodes représentent la population par un graphe, où chaque individu est un sommet et les arêtes pondérées reflètent leur similarité, qui peut intégrer des données hors imagerie comme l'âge ou le sexe. Ensuite, des algorithmes d'apprentissage de variétés \cite{wolz2012} ou de regroupement (\emph{clustering}) s'appliquent. Selon Parisot et al., ces approches présentent une limite opposée~: elles ne s'appuient que sur les similarités entre paires de sujets, sans exploiter directement les caractéristiques de chaque individu.
+
+\paragraph{Une autre piste, que l'article ne discute pas~: corriger l'effet site.} Une approche plus directe consisterait à atténuer l'effet site au niveau des caractéristiques, par exemple en soustrayant la moyenne par site à chaque sujet. C'est le principe des techniques d'harmonisation comme ComBat, que Yu et al.~\cite{yu2018} emploient pour la connectivité fonctionnelle~; notre expérience E7 (section~\ref{sec:graphe}) s'en rapproche.
+
+\subsection{Les outils disponibles en 2017}
+\label{sec:outils}
+
+Les réseaux convolutifs sur images exploitent la structure régulière de la grille de pixels, chaque pixel ayant les mêmes voisins (haut, bas, gauche, droite), ordonnés de la même manière. Cette régularité permet d'appliquer le même filtre sur toute l'image. En revanche, un graphe ne possède pas cette structure régulière~: le nombre de voisins varie d'un nœud à l'autre, et ces voisins n'ont pas d'ordre prédéfini. Trois travaux, tous cités par l'article, répondent à cette difficulté. Le traitement du signal sur graphe~\cite{shuman2013} introduit la notion de «~fréquences~» sur un graphe quelconque, en se basant sur son laplacien. Ce cadre permet de définir des filtres similaires à ceux du traitement du signal classique (section~\ref{sec:filtres}). Defferrard et al.~\cite{defferrard2016} exploitent cette idée pour concevoir des réseaux convolutifs sur graphe, où les filtres sont des polynômes de Chebyshev. Ces filtres, à la fois rapides à calculer et locaux, forment la couche qu'utilise l'article. Kipf et Welling~\cite{kipf2017} appliquent ce type de réseau à la classification \emph{semi-supervisée} des nœuds d'un graphe. Dans ce cadre, quelques nœuds ont des étiquettes connues, et le modèle prédit celles des autres.
+
+\subsection{Les choix de l'article et leurs raisons}
+\label{sec:choix}
+
+L'article combine les deux approches~: il conserve les caractéristiques de chaque individu (famille 1) tout en les organisant sur un graphe (famille 2). Chacune des décisions des auteurs vise à surmonter l'un des obstacles du problème.
+\begin{itemize}
+  \item \emph{Un nœud par sujet, porteur de ses caractéristiques.} Selon l'article, un sujet s'apparente à un pixel, tandis que son vecteur de connectivité joue le rôle de l'intensité lumineuse. Le graphe de population prend la place de la grille de l'image. Classer les sujets revient alors à segmenter une image.
+  \item \emph{Les données d'Abraham et al.}~: les auteurs reprennent les mêmes 871 sujets, le même prétraitement, le même type de caractéristiques (le vecteur de connectivité) et une validation croisée à 10 plis (\emph{folds}), afin de se comparer à l'état de l'art. L'article indique que cette stratégie de validation est «~similaire~» à celle d'Abraham et al., mais les deux protocoles diffèrent nettement (section~\ref{sec:limites-eval}).
+  \item \emph{Une sélection de 2000 caractéristiques} au moyen d'un classifieur ridge, pour lutter contre la grande dimension~(i).
+  \item \emph{Le site et le sexe sur les arêtes.} Les auteurs supposent que des sujets issus du même site présentent davantage de similitudes, en raison des variations de protocole entre les sites~; c'est leur réponse à l'effet site~(ii). Le poids d'une arête est également multiplié par une mesure de similarité entre les connectomes des sujets. Les auteurs motivent ce choix par l'observation de groupes distincts de connectomes, selon le diagnostic, dans certains sites. Ainsi, des sujets aux connectomes proches auraient plus de chances de partager un même diagnostic. La section~\ref{sec:graphe} évalue cette hypothèse. L'inclusion du sexe parmi les critères n'est pas explicitement justifiée pour la base ABIDE.
+  \item \emph{Des filtres de Chebyshev d'ordre $K = 3$} pour les convolutions sur graphe. Ces filtres limitent leur effet aux sujets voisins, ce qui permet de ne pas mélanger des sujets éloignés.
+  \item \emph{Un apprentissage semi-supervisé transductif}~: les sujets de test, bien que présents dès l'entraînement, conservent leur diagnostic masqué. L'article postule que l'information des étiquettes se diffuse à travers le graphe, sous l'hypothèse que des nœuds fortement connectés présentent davantage de similarités.
+\end{itemize}
+Parisot et al. rapportent une exactitude (\emph{accuracy}, la part des sujets de test bien classés) de 69,5~\% sur la base ABIDE, contre 66,8~\% pour l'état de l'art. L'article mentionne une amélioration «~significative ($p < 0{,}05$)~» par rapport à un classifieur ridge et à un graphe aléatoire, sans préciser le test statistique employé.
+
+\subsection{Ce qui a suivi}
+
+Parisot et al. ont ensuite détaillé leur approche dans une publication étendue en 2018~\cite{parisot2018}. Selon Mueller et al.~\cite{mueller2024}, de nombreuses méthodes ont depuis été proposées pour construire ou apprendre ces graphes de population. Cependant, ces chercheurs contestent leur utilité~: sur diverses bases, dont ABIDE, des méthodes simples telles que les forêts aléatoires ou les modèles linéaires rivalisent avec les réseaux de neurones sur graphe. Daniel Rueckert, dernier auteur de l'article de 2017, participe à cette remise en question.
+
+\subsection{Notre démarche}
+
+Nous cherchons à vérifier si l'amélioration rapportée provient effectivement du graphe. Nos apports sont les suivants~:
+\begin{itemize}
+  \item Nous avons réimplémenté toute la méthode en PyTorch et l'avons vérifiée pas à pas en la comparant au code fourni par les auteurs\footnote{Code et résultats~: \url{https://github.com/Lounes-KEBDI/population-gcn-reimpl}.}.
+  \item Nous avons réalisé quatre expériences de contrôle (E4 à E7), en sus des deux comparaisons de l'article (E2 et E3), toutes évaluées avec un test statistique adapté à la validation croisée.
+  \item Une analyse de la forme du graphe (densité, distances, homophilie) aide à comprendre pourquoi il apporte si peu.
+\end{itemize}
+
+%======================================================================
+\section{La méthode expliquée}
+
+La figure~\ref{fig:pipeline} décrit le pipeline. En cas d'omission dans l'article ou de divergence entre le texte et le code, nous privilégions le code public des auteurs. Les différences observées sont détaillées en section~\ref{sec:ecarts}.
+
+\subsection{Des connectomes aux caractéristiques}
+
+Comme l'article, nous utilisons la bibliothèque \texttt{nilearn} pour récupérer les données d'ABIDE, traitées préalablement par le pipeline C-PAC~\cite{craddock2013}. Pour chaque participant, le pipeline fournit le signal moyen de 111 régions issues de l'atlas de Harvard-Oxford, soit une matrice $T \times 111$ où $T$ représente le nombre d'instants.
+
+On commence par estimer la corrélation entre les signaux de chaque paire de régions. L'article parle de corrélations de Pearson~; comme le code des auteurs, nous avons choisi l'estimateur de Ledoit-Wolf, par défaut dans \texttt{nilearn}, qui ramène légèrement les corrélations vers 0. La matrice des corrélations obtenue est une matrice carrée symétrique de taille $111 \times 111$, dont la diagonale est constituée de 1. L'information utile se trouve dans le triangle situé au-dessus de la diagonale, soit $(111^2 - 111)/2 = 6105$ valeurs. On applique ensuite la transformée de Fisher, $\operatorname{arctanh}$, qui envoie ces valeurs de $]-1, 1[$ sur $\R$. Cela donne une matrice $X \in \R^{871 \times 6105}$.
+
+À chaque pli, une sélection de caractéristiques est effectuée en utilisant uniquement les données d'entraînement. Pour cela, un classifieur ridge est d'abord entraîné sur l'ensemble des colonnes. Ensuite, les 100 colonnes dont les coefficients sont les plus faibles en valeur absolue sont supprimées. Cette opération est répétée jusqu'à ce qu'il ne reste que 2000 colonnes. On obtient ainsi une matrice $X_\text{sel} \in \R^{871 \times 2000}$.
+
+\subsection{Le graphe de population}
+
+Parisot et al. définissent une matrice d'adjacence $W$ qui relie chaque paire de sujets $v \neq w$ par un poids donné par l'équation~\eqref{eq:graph}~:
+\begin{equation}
+  W(v,w) = \operatorname{Sim}(v,w)\,\big(\delta_{\text{sexe}}(v,w) + \delta_{\text{site}}(v,w)\big),
+  \label{eq:graph}
+\end{equation}
+où la fonction $\delta_\text{sexe}(v,w)$ indique si les deux sujets ont le même sexe~: elle prend alors la valeur 1, 0 sinon (de même pour le site). Selon le nombre de critères partagés, la similarité est donc multipliée par 0, 1 ou 2.
+L'article mentionne que $\operatorname{Sim}$ mesure une «~distance de corrélation~», ce qui est inapproprié puisqu'une distance augmente lorsque deux sujets diffèrent. En réalité, leur code utilise un noyau gaussien~: $\operatorname{Sim}(v,w) = \exp\!\big(-d(v,w)^2 / 2\sigma^2\big)$, où $d(v,w) = 1 - \operatorname{corr}(x_v, x_w)$ est calculée sur les lignes de $X_\text{sel}$. Le paramètre $\sigma$ est la moyenne de toutes ces distances. La similarité $\operatorname{Sim}$ est toujours strictement positive (aucun seuil)~: $W(v,w) = 0$ uniquement si les sujets $v$ et $w$ diffèrent à la fois par le sexe et par le site. La structure du graphe est donc inchangée d'un pli à l'autre, seuls ses poids varient.
+
+\subsection{Le laplacien fait circuler l'information}
+\label{sec:laplacien}
+
+La matrice $D$ rassemble les degrés $d_v = \sum_w W(v,w)$ sur sa diagonale. On définit alors le laplacien normalisé comme la matrice $L = I - D^{-1/2} W D^{-1/2}$, de dimension $871 \times 871$, dont les éléments sont
+\[
+  L(v,v) = 1, \qquad L(v,w) = -\frac{W(v,w)}{\sqrt{d_v d_w}} \quad (v \neq w).
+\]
+Cette matrice agit sur un signal $x \in \R^{871}$, qui associe une valeur à chaque sujet (par exemple une colonne de $X_\text{sel}$), en produisant
+\begin{equation}
+  (Lx)_v = x_v - \sum_{w \neq v} \frac{W(v,w)}{\sqrt{d_v d_w}}\, x_w .
+\end{equation}
+Multiplier par $L$ revient donc à comparer chaque sujet à une somme pondérée de ses voisins immédiats. C'est $L$ qui introduit dans le modèle le graphe, et donc le site et le sexe~; quant à l'imagerie, elle intervient à la fois par $X_\text{sel}$ et par $L$, via $\operatorname{Sim}$.
+
+\paragraph{Un exemple.} Considérons trois sujets alignés A--B--C, avec des poids d'arêtes $W(A,B) = 2$ et $W(B,C) = 1$. Les degrés des nœuds sont $d_A = 2$, $d_B = 3$ et $d_C = 1$, ce qui donne
+\[
+  L(A,B) = -\frac{2}{\sqrt{6}}, \qquad L(B,C) = -\frac{1}{\sqrt{3}}, \qquad L(A,C) = 0 .
+\]
+La valeur $L(A,C)$ est nulle puisque A et C ne sont pas directement connectés~: une multiplication par $L$ ne permet pas de transmettre d'information entre eux. L'élément $(L^2)(A,C)$ s'obtient en multipliant la ligne A de $L$ par la colonne C~:
+\begin{align*}
+  (L^2)(A,C) &= L(A,A)\,L(A,C) + L(A,B)\,L(B,C) + L(A,C)\,L(C,C) \\
+             &= 0 + \frac{2}{\sqrt{6}} \cdot \frac{1}{\sqrt{3}} + 0 \;=\; \frac{2}{\sqrt{18}} \;\approx\; 0{,}47 .
+\end{align*}
+Le seul terme non nul fait intervenir B, voisin à la fois de A et de C~: c'est le chemin A~$\to$~B~$\to$~C, long de deux sauts. Ainsi, multiplier deux fois par $L$ permet de transmettre l'information de A à C.
+
+\paragraph{Le cas général.} De la même façon, pour deux sujets $v$ et $w$, $(L^2)(v,w) = \sum_{u} L(v,u)\, L(u,w)$, avec $u$ parcourant les 871 sujets. Un terme de cette somme n'est non nul que si ses deux facteurs le sont~: $u$ est $v$ ou un voisin de $v$, et $w$ est $u$ ou un voisin de $u$. Dès lors, un chemin $v \to u \to w$ de deux sauts au plus est nécessaire pour que le terme soit non nul. S'il n'en existe aucun, $(L^2)(v,w) = 0$~; le même raisonnement vaut si l'on recommence avec $L^k = L^{k-1} L$. On obtient ainsi $(L^k)(v,w) = 0$ si $w$ est à plus de $k$ sauts de $v$. Comme $(L^k x)_v = \sum_w (L^k)(v,w)\, x_w$, il suffit de considérer les sujets situés à $k$ sauts au maximum.
+
+\subsection{Fréquences et filtres sur un graphe}
+\label{sec:filtres}
+
+\paragraph{À quoi sert cette section.} Elle répond à la question de la section~\ref{sec:outils} (des convolutions sans grille régulière), clarifie le terme «~spectral~» du titre de l'article et explique surtout l'emploi de polynômes de $L$~: ces polynômes se calculent par des produits matriciels et sont locaux. Notre analyse, présentée en section~\ref{sec:graphe}, remet cependant en question cette propriété de localité.
+
+\paragraph{Les fréquences d'un graphe.} Sur une image, une convolution consiste à multiplier chaque fréquence de Fourier par un gain. Sur un graphe, les fréquences se déterminent au moyen du laplacien. Cette matrice $L$ étant symétrique, elle se décompose en $L = U \Lambda U^\top$, où $U$ est une matrice $871 \times 871$ dont les colonnes sont des vecteurs propres orthonormés ($U^\top U = I$), et $\Lambda$ contient les valeurs propres sur sa diagonale. En développant l'expression et en exploitant $\sum_w W(v,w) = d_v$, on établit que
+\begin{equation}
+  x^\top L x = \tfrac12 \sum_{v,w} W(v,w) \Big(\frac{x_v}{\sqrt{d_v}} - \frac{x_w}{\sqrt{d_w}}\Big)^2 \;\geq\; 0 .
+\end{equation}
+Cette expression reste faible quand le signal présente peu de variations entre des sujets fortement connectés. Pour un vecteur propre $u$ associé à la valeur propre $\lambda$, elle prend la valeur $u^\top L u = \lambda$~: les valeurs propres sont positives ou nulles. Un vecteur propre de petite valeur propre représente un signal «~lisse~» sur le graphe (basse fréquence)~; à l'inverse, un vecteur propre de grande valeur propre varie fortement d'un voisin à l'autre (haute fréquence). La transformée de Fourier sur graphe correspond alors au changement de base $\hat x = U^\top x$.
+
+\paragraph{Filtre spectral.} Pour filtrer un vecteur $x$, on commence par le projeter dans la base des fréquences. On applique ensuite à chaque composante un gain, puis on revient dans l'espace original~: $g(L)\,x = U\, g(\Lambda)\, U^\top x$, où $g(\Lambda)$ est une matrice diagonale. On qualifie ce procédé de \emph{convolution spectrale}, car le filtre opère sur le spectre de $L$, c'est-à-dire l'ensemble de ses valeurs propres.
+
+\paragraph{Filtre polynomial.} Puisque $U^\top U = I$, on a $L^2 = U \Lambda U^\top\, U \Lambda U^\top = U \Lambda^2 U^\top$, et on en déduit que $L^k = U \Lambda^k U^\top$ pour tout $k$. Si le gain est un polynôme, on obtient donc
+\[
+  \sum_k \theta_k L^k = U \Big(\sum_k \theta_k \Lambda^k\Big) U^\top .
+\]
+Le filtre s'obtient alors par multiplication avec $L$, sans déterminer $U$. D'après la section~\ref{sec:laplacien}, un polynôme de degré $K$ ne relie que des sujets à $K$ sauts au maximum. Ces deux propriétés sont soulignées par l'article~; la première est surtout pertinente pour les très grands graphes, car avec 871 sujets, le calcul de $U$ est rapide.
+
+\paragraph{Base de Chebyshev.} Pour exprimer les polynômes, l'article suit Defferrard et al.~\cite{defferrard2016} et utilise les polynômes de Chebyshev, définis par $T_0(x) = 1$, $T_1(x) = x$ et $T_k(x) = 2x\,T_{k-1}(x) - T_{k-2}(x)$. Ces polynômes satisfont $T_k(\cos\theta) = \cos(k\theta)$, ce qui les maintient dans l'intervalle $[-1, 1]$ pour $x$ dans $[-1, 1]$. L'article ramène d'abord les valeurs propres entre $-1$ et $1$ en posant $\Lt = 2L/\lambda_{\max} - I$. Chaque $T_k(\Lt)$ reste un polynôme de degré $k$ en $L$ et conserve donc la propriété des $k$ sauts. Une couche de convolution sur graphe transforme les caractéristiques $H \in \R^{871 \times F_\text{in}}$ en
+\begin{equation}
+  H' = \sum_{k=0}^{K} T_k(\Lt)\, H\, \Theta_k, \qquad \Theta_k \in \R^{F_\text{in} \times F_\text{out}} .
+  \label{eq:cheb}
+\end{equation}
+Les seuls paramètres appris sont les matrices $\Theta_k$, partagées par tous les nœuds, de même qu'un filtre de convolution s'applique à l'identique sur tous les pixels.
+
+\subsection{Le réseau}
+
+Parisot et al. utilisent un GCN avec deux couches~\eqref{eq:cheb} de polynômes de Chebyshev d'ordre $K = 3$, soit quatre termes $T_0$ à $T_3$. La première couche ($2000 \to 16$) est suivie d'une activation ReLU, la seconde ($16 \to 2$) d'un softmax pour la classification. Un abandon (\emph{dropout}) de 0,3 précède chaque couche, et les couches n'ont pas de biais. Sans que l'article le mentionne, le code divise d'abord chaque ligne de $X_\text{sel}$ par sa somme, une opération issue du code de Kipf et Welling~\cite{kipf2017}. Ce prétraitement, pensé pour des comptages de mots, toujours positifs, retire ici à chaque sujet son niveau global de connectivité, bien que certaines caractéristiques puissent être négatives. Le ridge reçoit $X_\text{sel}$ sans cette normalisation, comme dans le code des auteurs. La perte combine l'entropie croisée sur les sujets d'entraînement et un terme de régularisation $5 \cdot 10^{-4} \times \tfrac12 \|\Theta^{(1)}\|^2$ sur les poids de la première couche. L'optimisation emploie Adam avec un pas de 0,005, pendant 150 époques. À chaque époque, le réseau calcule la sortie pour les 871 sujets~; à la fin, il attribue à chaque sujet de test la classe la plus probable. Les auteurs indiquent que ces paramètres ont été sélectionnés par recherche sur grille «~sur la base complète~».
+
+\subsection{Réimplémentation et reproduction}
+\label{sec:repro}
+
+Nous avons tout réimplémenté avec PyTorch et scikit-learn~\cite{pedregosa2011}. Comme dans le code des auteurs, nous avons calculé une fois par pli les quatre matrices $T_k(\Lt)$ de dimension $871 \times 871$, avant de les combiner selon~\eqref{eq:cheb} par multiplication matricielle. Un entraînement prend environ une seconde\footnote{La couche \texttt{ChebConv} de PyTorch Geometric est beaucoup trop lente~: son exécution sur notre graphe prend plusieurs minutes par entraînement, car elle transmet un message sur chaque arête, dans les deux directions, soit $2 \times 282\,892 = 565\,784$ messages de 2000 valeurs par saut. Les résultats concordent néanmoins, aux erreurs d'arrondi près.}.
+
+Nous avons confronté chaque étape au code des auteurs~: 871 sujets rangés dans un ordre identique, 10 plis stratifiés (chaque pli conserve la proportion d'autistes) créés sans permutation, mêmes caractéristiques, même sélection, même graphe, même architecture et même fonction de coût. La seule divergence intentionnelle porte sur le nombre d'initialisations~: nous en moyennons 10 (graines 0 à 9), conformément à l'article, tandis que le code des auteurs n'en utilise qu'une.
+
+Nous évaluons l'exactitude globale (proportion de sujets correctement classés sur les 871) et l'AUC, moyennée sur les plis. L'AUC représente la probabilité qu'un sujet autiste ait un score supérieur à celui d'un sujet contrôle, tous deux tirés au hasard. Elle vaut 0,5 pour le hasard et 1 pour un classement idéal. Les auteurs ne présentent leurs résultats que sous forme de boîtes à moustaches. Nous avons estimé leurs moyennes à partir de leur figure~2, avec une précision d'environ $\pm 0{,}2$ point. Pour le GCN, nos résultats atteignent 69,0~\% et 0,748, alors que la figure indique 69,6~\% et 0,750 (69,5~\% dans le texte). Le ridge du code des auteurs ($\alpha = 1$, valeur par défaut, appliqué à $X_\text{sel}$) donne 66,1~\% et 0,697, contre 65,3~\% et 0,694. Le GCN sur un graphe aléatoire de même densité fournit 65,8~\% et 0,715, contre 66,2~\% et 0,720. Nos valeurs d'AUC diffèrent de moins de 0,01 de celles de l'article, et nos exactitudes en sont à moins d'un point (figure~\ref{fig:boxplots}, croix noires). Un détail indique que nos plis sont bien ceux de l'article~: un pli de notre ridge, le pli 4, atteint 79,3~\% et 0,886, ce qui correspond au point isolé du ridge sur la figure de l'article, autour de 0,80 et 0,90.
+
+Une divergence persiste. Notre modèle GCN surpasse le classifieur ridge de 2,9 points, alors que l'article mentionne environ 4,1~\% et que sa figure en affiche 4,3~: notre GCN est 0,6 point en dessous de celui des auteurs, et notre ridge 0,8 point au-dessus. En exactitude, le graphe aléatoire et le ridge sont aussi classés dans l'ordre inverse de l'article, mais à moins d'un point l'un de l'autre dans les deux cas. Par ailleurs, le texte de l'article indique que le graphe aléatoire produit des résultats «~équivalents ou pires~» que le ridge. Pourtant, sa figure le dément~: sur ses quatre panneaux, incluant ADNI, le graphe aléatoire ne se montre jamais inférieur au ridge, et il est nettement meilleur en AUC sur ABIDE (0,720 contre 0,694). Nous observons cette même tendance (0,715 contre 0,697).
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=\textwidth]{figures/fig2_abide.pdf}
+  \caption{Exactitude (a) et AUC (b) sur les 10 plis, suivant le style de la figure~2 de l'article. Chaque boîte renferme 10 valeurs, une par pli (pour les GCN, moyenne de 10 initialisations). Le point rouge indique la moyenne sur les plis, la croix noire celle de l'article pour les trois méthodes qu'il compare.}
+  \label{fig:boxplots}
+\end{figure*}
+
+%======================================================================
+\section{Limites et extensions}
+\label{sec:limites}
+
+Chaque question soulevée dans cette partie fait l'objet d'une expérience distincte, sur les mêmes 10 plis.
+
+\subsection{Le test statistique}
+
+\question{Test}{L'avantage annoncé par l'article est-il significatif~?}
+\etape{Pourquoi cette question} Le choix du test n'est pas anodin ici~: nos 10 plis ne constituent pas 10 expériences indépendantes. Deux ensembles d'entraînement partagent 696 ou 697 de leurs 783 ou 784 sujets~: les 10 modèles voient donc des données presque identiques, et leurs résultats ne sont pas indépendants.
+\etape{Construction} Fonction \texttt{t\_test\_corrige} du script \texttt{summarize.py}. Pour comparer une méthode à E1, on calcule pour chaque pli l'écart entre leurs exactitudes (ou leurs AUC), ce qui donne $J = 10$ valeurs, de moyenne $\bar d$ et d'écart-type $s$. Le $t$-test apparié standard calcule $t = \bar d / \sqrt{s^2 / J}$ et le compare à 2,26, seuil à 5~\% de la loi de Student avec $J - 1 = 9$ degrés de liberté. Toutefois, ce test suppose l'indépendance des 10 différences~; sans elle, $s^2/J$ sous-estime la variance de $\bar d$. Nadeau et Bengio~\cite{nadeau2003} proposent une correction en remplaçant $1/J$ par $1/J + n_\text{test}/n_\text{train}$~:
+\begin{equation}
+  t = \frac{\bar d}{\sqrt{\big(\frac{1}{J} + \frac{n_\text{test}}{n_\text{train}}\big)\, s^2}}, \qquad \frac{n_\text{test}}{n_\text{train}} \approx \frac{87}{784} \approx \frac{1}{9}.
+\end{equation}
+Cette modification multiplie la variance par un facteur $(1/10 + 1/9)/(1/10) \approx 2{,}1$. Initialement développée pour des découpages aléatoires répétés, cette correction a été appliquée par Bouckaert et Frank~\cite{bouckaert2004} à la validation croisée répétée. Dans le cas d'une unique validation croisée, comme ici, elle reste une approximation, mais bien plus prudente que le test classique.
+\etape{Résultat} Examinons la comparaison effectuée dans l'article entre le réseau GCN (E1) et le classifieur ridge (E3). Pli par pli, nos écarts d'exactitude valent 1,4~; 5,5~; 5,4~; $-6{,}1$~; 7,6~; 2,8~; 0,3~; 3,6~; 3,0~; 5,4 points. On en tire une moyenne $\bar d = 2{,}88$ et un écart-type $s = 3{,}82$. Avec le test standard, on obtient $t = 2{,}4 > 2{,}26$ et donc $p = 0{,}041$~: cette différence paraît significative. En revanche, après correction, on trouve $t = 1{,}6 < 2{,}26$ et $p = 0{,}135$~: elle ne l'est pas.
+\etape{Conclusion} Avec le test standard, nous aurions confirmé l'article~; avec le test apparié corrigé, aucun gain significatif n'apparaît face au ridge. Pour la suite, nous adoptons ce dernier test.
+\etape{Ce que le test ne dit pas} L'expression «~non significatif~» indique une absence de preuve, non une absence d'effet. Avec seulement 10 plis, la puissance de ce test est faible~: à 95~\% de confiance, un écart d'exactitude n'est connu qu'à 3,4 à 5,4 points près selon la comparaison (tableau~\ref{tab:results}). Seul un écart d'environ 4 points ou plus pourrait donc être détecté, et le gain annoncé par l'article se situe à la limite de ce qu'une seule validation croisée permet de voir. Par ailleurs, nous effectuons 12 tests (6 comparaisons, 2 mesures), et la correction de Holm n'en laisse aucun significatif. Enfin, cette variabilité provient des plis, non des initialisations~: l'exactitude globale de E1 oscille entre 68,4 et 69,8~\% selon la graine utilisée (écart-type de 0,4 point), et nous en moyennons 10.
+
+\begin{table*}[t]
+  \caption{Résultats sur les 10 plis. L'exactitude globale correspond à la part de sujets correctement classés sur 871, l'AUC à la moyenne des plis~; $\pm$ donne l'écart-type entre les plis. Le $\Delta$ est l'écart E1~$-$~méthode, moyenné sur les plis~; il est positif si le GCN surpasse la méthode comparée, et son intervalle de confiance à 95~\% est corrigé. La valeur $p$ résulte d'un $t$-test apparié corrigé, sans ajustement pour les tests multiples~; avec la correction de Holm, la plus faible atteint 0,36.}
+  \label{tab:results}
+  \small
+  \begin{tabular}{@{}llcccccc@{}}
+    \toprule
+     & Méthode & Exactitude (\%) & $\Delta$ exactitude [IC 95~\%] & $p$ & AUC & $\Delta$ AUC [IC 95~\%] & $p$ \\
+    \midrule
+    E1 & GCN, graphe de population & \textbf{69,0} $\pm$ 3,5 & -- & -- & \textbf{0,748} $\pm$ 0,043 & -- & -- \\
+    E2 & GCN, graphe aléatoire & 65,8 $\pm$ 4,8 & 3,2 [$-$0,2~; 6,5] & 0,060 & 0,715 $\pm$ 0,052 & 0,033 [0,004~; 0,062] & 0,030 \\
+    E3 & Ridge, $\alpha = 1$ & 66,1 $\pm$ 5,8 & 2,9 [$-$1,1~; 6,9] & 0,135 & 0,697 $\pm$ 0,080 & 0,051 [$-$0,005~; 0,107] & 0,071 \\
+    E4 & Ridge, $\alpha$ réglé & 68,2 $\pm$ 4,2 & 0,8 [$-$2,8~; 4,4] & 0,620 & 0,728 $\pm$ 0,069 & 0,020 [$-$0,030~; 0,070] & 0,387 \\
+    E5 & GCN sans graphe & 67,1 $\pm$ 5,3 & 1,9 [$-$1,5~; 5,3] & 0,239 & 0,733 $\pm$ 0,057 & 0,015 [$-$0,013~; 0,043] & 0,261 \\
+    E6 & E4 + site et sexe & 65,9 $\pm$ 6,1 & 3,1 [$-$2,3~; 8,6] & 0,227 & 0,720 $\pm$ 0,071 & 0,029 [$-$0,027~; 0,085] & 0,273 \\
+    E7 & E4 + moyennes par site & 66,5 $\pm$ 5,7 & 2,5 [$-$2,4~; 7,5] & 0,277 & 0,721 $\pm$ 0,074 & 0,027 [$-$0,037~; 0,091] & 0,358 \\
+    \bottomrule
+  \end{tabular}
+\end{table*}
+
+\subsection{La comparaison est-elle équitable~?}
+
+Le tableau~\ref{tab:results} présente les sept expériences réalisées. Parmi les comparaisons du tableau, seule l'AUC du graphe aléatoire (E2) montre une différence significative au seuil de 5~\%, avec le test corrigé, mais elle ne survit pas à la correction de Holm.
+
+\question{E2}{Le graphe de population fait-il mieux qu'un graphe quelconque~?}
+\etape{Pourquoi cette expérience} Si les arêtes du vrai graphe portent une information utile (site, sexe, similarité), les placer au hasard doit dégrader le résultat. C'est le contrôle de l'article.
+\etape{Construction} Fonction \texttt{random\_graph}~: nous conservons les 282\,892 poids non nuls du graphe de population du pli, puis nous les redistribuons aléatoirement parmi les 378\,885 paires possibles. Cette redistribution conserve la densité et les valeurs des poids, mais rompt le lien avec le site, le sexe ou la similarité. Pour chaque graine, un nouveau graphe est généré.
+\etape{Résultat} 65,8~\% et 0,715, contre 69,0~\% et 0,748 ($p = 0{,}060$ et $0{,}030$).
+\etape{Conclusion} Le graphe réel surpasse le graphe aléatoire, mais cette amélioration n'est significative que pour l'AUC, et plus du tout après correction pour tests multiples. De plus, le graphe aléatoire fait moins bien que l'absence de graphe (E5~: 67,1~\% et 0,733), bien que cette différence ne soit pas significative ($p = 0{,}20$ et $0{,}09$). Mélanger chaque sujet avec des sujets choisis aléatoirement pourrait perturber ses caractéristiques. Cette comparaison ne permet donc pas de conclure que le bon graphe améliore les résultats~: elle peut aussi traduire le fait qu'un mauvais graphe les dégrade. C'est l'expérience E5 qui isole l'apport du graphe.
+
+\question{E4}{Le ridge perd-il seulement parce que son paramètre n'est pas réglé~?}
+\etape{Pourquoi cette expérience} Les auteurs n'indiquent pas la valeur du paramètre de régularisation $\alpha$, et leur code conserve la valeur par défaut $\alpha = 1$, tandis que le GCN a été ajusté. Si l'écart disparaît une fois $\alpha$ réglé, il provenait du réglage, non du graphe.
+\etape{Construction} Fonction \texttt{ridge\_tuned}~: à chaque pli, on divise les données d'apprentissage en 5 fractions. Pour chacune, on refait la sélection des 2000 caractéristiques sur les 4 autres fractions, puis on entraîne un ridge pour 21 valeurs de $\alpha$ allant de $10^{-5}$ à $10^{5}$. La valeur de $\alpha$ offrant la meilleure exactitude moyenne sur les fractions réservées est retenue, et le modèle est réentraîné sur l'ensemble des données d'apprentissage avant d'être testé. La sélection des caractéristiques se répète systématiquement, car elle repose sur les étiquettes. Sans cette précaution, la validation croisée serait trop optimiste.
+\etape{Résultat} 68,2~\% et 0,728, contre 66,1~\% et 0,697 avec $\alpha = 1$.
+\etape{Conclusion} Ce réglage réduit l'écart avec le GCN à 0,8 point ($p = 0{,}62$), contre 2,9 points initialement. L'AUC du ridge progresse de 0,031, et cette fois de façon significative ($p = 0{,}018$ entre E4 et E3). Une part notable de la supériorité affichée provenait donc d'un mauvais réglage du ridge.
+
+\question{E5}{Le gain vient-il du graphe ou du réseau de neurones~?}
+\etape{Pourquoi cette expérience} Le GCN se distingue du ridge par deux aspects~: il combine un réseau à deux couches non linéaires avec un graphe. Pour séparer leurs effets, on conserve le réseau et on supprime le graphe.
+\etape{Construction} Fonction \texttt{e5\_gcn\_no\_graph}~: le modèle garde la même architecture et le même protocole d'apprentissage, mais on remplace les quatre matrices $T_k(\Lt)$ par la matrice identité $I$ ($871 \times 871$). La couche s'écrit alors $H' = H(\Theta_0 + \Theta_1 + \Theta_2 + \Theta_3)$. La prédiction pour un individu ne repose plus que sur ses propres caractéristiques, c'est-à-dire sa ligne de $H$. Nous gardons quatre identités plutôt qu'un seul terme~: les deux versions représentent les mêmes fonctions, mais elles ne s'entraînent pas de la même façon. Les quatre matrices $\Theta_k$ reçoivent le même gradient, ce qui conduit Adam à leur appliquer des mises à jour presque identiques. Contrairement au cas où l'on n'utilise qu'un seul terme, leur somme évolue donc environ 4 fois plus vite. Sa pénalité $\ell_2$ est aussi environ 4 fois plus faible, et son initialisation 2 fois plus grande. C'est probablement la raison pour laquelle la version avec un seul terme s'entraîne mal en 150 époques. La configuration à quatre identités constitue le contrôle le plus proche de E1.
+\etape{Résultat} 67,1~\% et 0,733~: le graphe n'ajoute que 1,9 point d'exactitude et 0,015 d'AUC ($p = 0{,}24$ et $0{,}26$).
+\etape{Conclusion} Sans le graphe, le réseau comble déjà une large part de l'écart avec le ridge de l'article en AUC (0,036 sur 0,051), mais seulement un tiers en exactitude (1,0 point sur 2,9)~; l'apport spécifique du graphe reste non significatif, avec un intervalle de confiance s'étendant de $-1{,}5$ à $5{,}3$ points d'exactitude.
+
+\question{E6}{Le GCN gagne-t-il parce qu'il connaît le site et le sexe~?}
+\etape{Pourquoi cette expérience} Le GCN intègre le site et le sexe par le graphe, une information absente du ridge. Si ces données constituaient un atout déterminant, les fournir directement au ridge devrait combler l'écart entre les deux méthodes.
+\etape{Construction} Fonction \texttt{e6\_ridge\_site\_sex}~: nous suivons la même démarche que pour E4, mais nous enrichissons chaque sujet de 20 colonnes dédiées au site (1 pour son site, 0 pour les autres) et d'une colonne pour le sexe (0 pour les hommes, 1 pour les femmes), soit 2021 colonnes au total. Ces colonnes sont ajoutées après la sélection de caractéristiques, qui ne peut donc pas les éliminer.
+\etape{Résultat} 65,9~\% et 0,720 ($p = 0{,}23$ et $0{,}27$), moins que E4 sans ces colonnes.
+\etape{Conclusion} L'ajout du site et du sexe ne bénéficie pas au ridge~; la diminution de 2,3 points par rapport à E4 reste non significative ($p = 0{,}20$). Deux facteurs pourraient expliquer cette absence d'effet. D'abord, dans un cadre linéaire, une colonne de site ne modifie que l'ordonnée à l'origine pour les sujets de ce site~: elle ne compense pas un déplacement des caractéristiques, ce que teste E7. Ensuite, 190 sujets (21,8~\%) sont évalués sur un site absent de leur jeu d'entraînement~: la colonne de ce site vaut 0 chez tous les sujets d'entraînement, et le ridge n'a rien pu apprendre à son sujet.
+
+\subsection{Que fait vraiment le graphe~?}
+\label{sec:graphe}
+
+\question{Analyse du graphe}{Le graphe a-t-il la forme qu'il faudrait pour aider~?}
+\etape{Pourquoi cette analyse} La méthode s'appuie sur deux hypothèses. D'abord, les filtres appliqués sont de portée limitée~: un polynôme de degré $K$ (section~\ref{sec:filtres}) n'affecte que les sujets situés à $K$ sauts au plus. Cette propriété n'a d'intérêt que si $K$ sauts ne permettent pas d'atteindre l'ensemble des individus. Ensuite, la propagation des étiquettes le long des arêtes suppose que celles-ci relient principalement des sujets de même diagnostic. Cette condition, qualifiée d'\emph{homophilie}, est aussi la raison que donne l'article pour introduire la similarité (section~\ref{sec:choix}).
+\etape{Construction} Script \texttt{analyse\_graph.py}, sur le graphe du premier pli. On compte les arêtes et les voisins de chaque sujet, on calcule le diamètre (le plus grand nombre de sauts entre deux sujets, par plus courts chemins), et on mesure la part du poids total des arêtes qui relie deux sujets de même diagnostic. On la compare à la probabilité que deux sujets tirés au hasard aient le même diagnostic, $(403 \cdot 402 + 468 \cdot 467) / (871 \cdot 870)$.
+\etape{Résultat} Dans cette base, on dénombre 727 hommes et 144 femmes. La plupart des paires ont donc déjà le sexe en commun. Parmi toutes les paires possibles, 25,3~\% n'ont aucun critère en commun, 68,9~\% en partagent un seul, et seulement 5,8~\% partagent les deux. Au total, le graphe connecte 282\,892 des 378\,885 paires potentielles, soit une densité de 74,7~\%. Chaque sujet a en moyenne 650 voisins (de 150 à 762). Le diamètre du graphe vaut 2. Enfin, 50,4~\% du poids des arêtes relie des sujets partageant le même diagnostic, contre 50,2~\% pour deux sujets tirés au hasard.
+\etape{Conclusion} Aucune des deux hypothèses ne tient sur ABIDE. Le diamètre de 2 et le paramètre $K = 3$ permettent à chaque couche d'intégrer les 871 sujets, ce qui rend les filtres non locaux. De plus, en moyenne, deux sujets reliés ne partagent pas plus souvent le même diagnostic que deux sujets pris au hasard. Cette observation globale n'exclut pas l'homophilie au sein de certains sites qu'invoque l'article, mais elle rend peu probable un gain dû à la propagation des étiquettes par les arêtes.
+
+\question{E7}{Le graphe ne sert-il qu'à faire des moyennes par site~?}
+\etape{Pourquoi cette expérience} Lorsque deux sujets proviennent du même site, leur lien dans le graphe est renforcé par $\delta_\text{site}$. Chaque couche de convolution mélange ainsi un peu plus chaque sujet avec ceux de son site. L'amélioration du GCN pourrait résulter de cette moyenne par site, qui atténuerait l'effet site. Dans cette hypothèse, fournir directement au ridge la moyenne du site de chaque sujet devrait produire un gain comparable.
+\etape{Construction} Fonction \texttt{e7\_ridge\_site\_mean}~: pour chaque site, on calcule la moyenne des 2000 caractéristiques sur l'ensemble de ses sujets, sujets de test compris. Cette moyenne, calculée sans tenir compte des étiquettes (comme le GCN, qui voit les caractéristiques des sujets de test), est accolée aux caractéristiques de chaque individu, ce qui donne une matrice de dimension $871 \times 4000$. On suit ensuite la procédure de E4. Un modèle linéaire peut ainsi exploiter $x - m$, l'écart d'un sujet à la moyenne $m$ de son site, pour neutraliser l'effet moyen du site.
+\etape{Résultat} 66,5~\% et 0,721 ($p = 0{,}28$ et $0{,}36$), pas mieux que E4.
+\etape{Conclusion} L'expérience ne valide pas cette hypothèse, en tout cas pour un modèle linéaire.
+
+\subsection{Limites de l'évaluation}
+\label{sec:limites-eval}
+
+\paragraph{Un état de l'art mesuré autrement.} Le score de 66,8~\% d'Abraham et al., que l'article prend pour référence, ne provient pas du même protocole que celui employé dans l'article. C'est leur meilleure performance en configuration \emph{inter-sites}, où les plis de test contiennent des sites entièrement absents de l'apprentissage. Leur méthode s'appuie sur un autre atlas (MSDL), une autre mesure de connectivité (l'espace tangent), et des hyperparamètres optimisés par validation croisée imbriquée~\cite{abraham2017}. Avec l'atlas de Harvard-Oxford, leur meilleur pipeline atteint 66,4~\% en intra-sites et 63,6~\% en inter-sites (tableau A3 de leur article). Le protocole de l'article, qui regroupe partiellement les plis par site, se place entre ces deux configurations. La comparaison entre 69,5~\% et 66,8~\% met donc en regard deux protocoles distincts. D'ailleurs, notre ridge réglé en E4 (68,2~\%) dépasse déjà cet «~état de l'art~» en utilisant les caractéristiques du GCN.
+
+\paragraph{Des plis groupés par site.} Les plis sont constitués de manière séquentielle, suivant l'ordre de la base de données~: un pli de test inclut uniquement 1 à 5 des 20 sites disponibles, et 21,8~\% des sujets sont évalués sur un site non présent dans leur ensemble d'apprentissage. La performance du GCN varie beaucoup selon les plis, allant de 64 à 75~\% d'exactitude (figure~\ref{fig:boxplots}), ce qui affaiblit encore la puissance du test. Avec une seule partition, on ne peut pas séparer l'effet de la méthode de celui du découpage des données.
+
+\paragraph{Un cadre transductif.} Les caractéristiques des sujets de test entrent dans la construction du graphe, à travers $\operatorname{Sim}$ et son paramètre $\sigma$. Pour classer un nouveau sujet, il faut donc reconstruire le graphe avec des valeurs actualisées de $\sigma$, $\lambda_{\max}$ et $T_k(\Lt)$. Les poids $\Theta_k$ étant indépendants des nœuds, on pourrait conserver le réseau appris et n'effectuer qu'une passe avant, mais rien ne garantit qu'il reste performant~: ni l'article ni nos expériences ne l'ont vérifié. Les auteurs décrivent cette particularité comme un avantage, mais elle rend la méthode peu adaptée à un contexte clinique, où les patients se présentent un à un.
+
+\paragraph{Des réglages choisis sur toute la base.} L'article ajuste son GCN sur l'ensemble des 871 sujets, y compris les plis de test, tandis que le ridge conserve ses paramètres par défaut. Cette asymétrie avantage le GCN. Nous n'avons pas modifié ces réglages~: notre exactitude de 69,0~\% est donc elle aussi biaisée vers le haut, et E5 reprend des réglages choisis pour la version avec graphe.
+
+\paragraph{Des écarts entre l'article et le code.}\label{sec:ecarts} L'article évoque des corrélations de Pearson et une «~distance~» de corrélation, alors que le code utilise l'estimateur de Ledoit-Wolf et une similarité gaussienne. Le texte décrit un graphe «~creux~», dont la densité atteint pourtant 75~\%. Il omet de mentionner la division des caractéristiques par leur somme. L'article ne détaille ni le test statistique, ni la valeur de $\alpha$ pour le ridge, ni la méthode de placement des poids dans le graphe aléatoire, ni le nombre de neurones cachés. Le pli de test sert également d'ensemble de validation dans le code, sans impact ici, l'arrêt anticipé ne s'activant jamais en 150 époques. Enfin, le texte de l'article contredit sa propre figure concernant le graphe aléatoire (section~\ref{sec:repro}). Ces imprécisions n'affectent pas le résultat principal, mais elles empêchent toute reproduction sans accéder au code.
+
+%======================================================================
+\section{Conclusion et perspectives}
+
+Notre reproduction de Parisot et al. sur ABIDE donne 69,0~\% d'exactitude contre 69,5~\%, et des AUC à moins de 0,01 de celles de l'article pour les trois méthodes comparées. Cependant, après correction du déséquilibre des comparaisons et ajustement du test statistique, rien ne démontre plus l'apport du graphe de population. Un ridge correctement paramétré (68,2~\%) et le même réseau sans graphe (67,1~\%) ne s'écartent pas significativement du GCN, et seul un graphe aléatoire obtient une AUC inférieure, sans que cette différence résiste à une correction pour tests multiples. Bien que notre protocole ne puisse exclure un gain de quelques points, la structure du graphe rend ce scénario peu probable. Presque complet et de diamètre~2, le graphe transforme les filtres théoriquement locaux en opérateurs globaux, et ses arêtes ne reflètent pas les diagnostics. Ces observations rejoignent les conclusions de Mueller et al.~\cite{mueller2024} et y ajoutent une explication tirée de la structure du graphe.
+
+Malgré ces critiques, l'article présente de réels mérites. Son code public a rendu notre reproduction possible, jusqu'à retrouver ses plis. Utiliser un graphe aléatoire comme contrôle est une bonne idée, même si cela ne suffit pas à isoler l'effet du graphe. Et l'idée de placer les sujets sur un graphe a ouvert toute une littérature. Précisons enfin que nos conclusions ne valent que pour ABIDE~: dans le cas d'ADNI, les arêtes de poids $\lambda$ connectent les visites d'un même sujet, qui partagent toutes le même diagnostic, ce qui rend le graphe homophile par construction.
+
+Notre étude a elle aussi ses limites~: une seule base de données, un seul découpage en plis, et des paramètres de GCN calqués sur l'article. Plusieurs axes de recherche pourraient l'enrichir. (i) Analyser le spectre du laplacien~: pour un graphe complet, le laplacien normalisé ne possède que deux valeurs propres, 0 et $n/(n-1)$. Nous supposons que notre graphe, à 75~\% de densité, présente un spectre similaire, avec quelques valeurs propres isolées, liées au sexe et aux sites, les autres se concentrant autour de 1. Un filtre polynomial ne pourrait alors vraiment distinguer que ces quelques directions, qui correspondent à peu près aux moyennes par site et par sexe, ce qui expliquerait la similitude entre le GCN et E5. (ii) Séparer l'effet de $\operatorname{Sim}$ de celui du site et du sexe, en entraînant le GCN sur un graphe qui ne garde que l'un des deux. (iii) Fournir au modèle de E5 les moyennes par site, soit une version non linéaire de E7, et comparer le GCN à une méthode d'harmonisation comme ComBat~\cite{yu2018}, sans utiliser le diagnostic des sujets de test. (iv) Évaluer la méthode en laissant de côté des sites entiers, comme le font Abraham et al., et en répétant la validation croisée avec différents mélanges. (v) Construire des graphes plus clairsemés, par exemple en ne conservant pour chaque sujet que ses voisins les plus proches, afin de rendre les filtres plus localisés. (vi) Étendre cette étude à ADNI, en comparant le GCN à un ridge dont les prédictions sont moyennées sur les visites de chaque sujet.
+
+\bibliographystyle{ACM-Reference-Format}
+\bibliography{references}
+
+\end{document}
