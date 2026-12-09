@@ -1,0 +1,314 @@
+\documentclass[sigconf,nonacm]{acmart}
+
+\usepackage[english]{babel}
+
+\newcommand{\Lt}{\tilde{L}}
+\newcommand{\R}{\mathbb{R}}
+\newcommand{\question}[2]{\par\medskip\noindent\textbf{#1~— #2}\par\nopagebreak[4]}
+\newcommand{\etape}[1]{\par\noindent\textit{#1.}~}
+
+\settopmatter{printacmref=false}
+\pagestyle{plain}
+\setlength{\emergencystretch}{3em}
+
+\begin{document}
+
+\title{Do population graphs really make a difference?}
+\subtitle{Reproduction and critical analysis of Parisot et al.\ (2017) on ABIDE}
+
+\author{Lounes Kebdi}
+\affiliation{%
+  \institution{Université Paris-Saclay, Master 2 AI, \emph{Geometric Data Analysis} course}
+  \country{France}}
+\author{Lubin Longuépée}
+\affiliation{%
+  \institution{ENS Paris-Saclay, MVA master, \emph{Geometric Data Analysis} course}
+  \country{France}}
+
+\begin{abstract}
+In their 2017 MICCAI paper, Parisot et al. use graph convolutional networks (GCNs) to predict autism from resting-state functional MRI data. Their approach consists of organizing subjects in a \emph{population graph}. The authors report an accuracy of 69.5\% on 871 subjects from the ABIDE database, compared to 66.8\% for the method they present as state of the art. We reimplemented their method in PyTorch and verified it by comparing with their code. We obtain an accuracy of 69.0\%, and our AUC values differ by less than 0.01 from those of the authors for the three methods compared in the paper. To understand the origin of the observed improvement, we conducted four control experiments and applied a statistical test adapted to cross-validation. With this test, the reported advantage over the ridge classifier is not significant. A well-tuned ridge classifier achieves 68.2\%, while the same network without the graph achieves 67.1\%, with no significant difference from the GCN. Only a random graph yields a lower AUC, but this gap is no longer significant after correction for multiple testing. Thus, nothing demonstrates the contribution of the graph, although our protocol only allows us to detect gaps of about 4 percentage points. The structure of the graph nevertheless makes this contribution unlikely: 75\% of subject pairs are connected, two subjects are always at most two hops apart from each other, and edges do not connect subjects with the same diagnosis more often than chance would.
+\end{abstract}
+
+\maketitle
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=\textwidth]{figures/fig1_pipeline.pdf}
+  \caption{Pipeline of the paper. The gray boxes are common to the GCN and the ridge classifier, the blue ones specific to the GCN. A dashed line shows the path leading to the ridge classifier, used as a reference (E3) and as a basis for our variants E4, E6 and E7. The italic lines indicate the changes made by E2 and E5. The first two steps are computed once, the others at each of the 10 folds.}
+  \label{fig:pipeline}
+\end{figure*}
+
+%======================================================================
+\section{Context and motivations}
+
+\subsection{The problem}
+
+The diagnosis of autism spectrum disorder (ASD) currently relies on behavioral analysis. Brain-derived \emph{biomarkers} could therefore facilitate this diagnosis. Resting-state functional MRI (fMRI) is a possible source of such objective markers. This technique records the activity of $R$ brain regions for a few minutes. Each individual is then represented by their \emph{connectivity matrix}, which summarizes the correlations between the signals of their different regions.
+
+The ABIDE database~\cite{dimartino2014} gathers data for 1112 participants, autistic or control, from multiple imaging centers. Following Parisot et al.~\cite{parisot2017}, we worked on the 871 individuals selected by Abraham et al.~\cite{abraham2017} after checking the data quality: 403 autistic subjects and 468 controls from 20 different centers. Identifying the autistic subjects among them is challenging for three reasons. (i) Dimensionality: with the Harvard-Oxford atlas ($R = 111$ regions), each individual is characterized by $111 \times 110 / 2 = 6105$ correlations, for only 871 subjects. (ii) The \emph{site effect}: each center uses its own equipment and protocol; for example, the duration of the recordings varies from 78 to 316 time points depending on the center. (iii) The differences between autistic subjects and controls remain subtle: always answering ``control'' gives 53.7\% correct answers. Although the paper also addresses the ADNI database (Alzheimer's disease), we focus on ABIDE, the only database covered by the authors' public code.
+
+\subsection{What existed before the paper}
+\label{sec:avant}
+
+The paper lies halfway between two families of methods.
+
+\paragraph{Family 1: classifying each subject on its own.} Abraham et al.~\cite{abraham2017} tested various approaches on the same 871 subjects, all based on a connectivity vector per subject (e.g., its 6105 correlations) and a linear classifier. They varied the atlas that defines the regions, the connectivity measure, and the classifier, and evaluated each combination in two ways: in \emph{intra-site} cross-validation, where each site appears both in training and testing, and \emph{inter-site}, where the test folds contain sites entirely absent from training. Their best performance, 66.8\%, was achieved inter-site, with the MSDL atlas, a connectivity measure in tangent space, and hyperparameters optimized by nested cross-validation; this is the score the paper takes as the state of the art. With the Harvard-Oxford atlas, the one used in the paper, their best pipeline reached 66.4\% intra-site and 63.6\% inter-site (Table A3 in their paper). Parisot et al. emphasize that these methods treat each subject in isolation, without exploiting similarities between individuals. According to them, this would make generalization harder, especially when the data come from different protocols.
+
+\paragraph{Family 2: connecting subjects in a graph.} Other methods represent the population as a graph, where each individual is a node and weighted edges reflect their similarity, which can integrate non-imaging data such as age or sex. Then, manifold learning algorithms \cite{wolz2012} or clustering algorithms are applied. According to Parisot et al., these approaches have an opposite limitation: they rely solely on pairwise similarities between subjects, without directly using each individual's features.
+
+\paragraph{Another avenue, which the paper does not discuss: correcting the site effect.} A more direct approach would be to mitigate the site effect at the feature level, for example by subtracting the site mean from each subject. Our experiment E7 (Section~\ref{sec:graphe}) is close to this.
+
+\subsection{The tools available in 2017}
+\label{sec:outils}
+
+Convolutional neural networks on images exploit the regular structure of the pixel grid, where each pixel has the same neighbors (top, bottom, left, right), ordered in the same way. This regularity allows the same filter to be applied across the entire image. In contrast, a graph does not have this regular structure: the number of neighbors varies from node to node, and these neighbors have no predefined order. Three works, all cited by the paper, address this difficulty. Graph signal processing~\cite{shuman2013} defines ``frequencies'' on any graph from its Laplacian, and thus filters similar to those of classical signal processing. We summarize the notions we need below, for an arbitrary graph; Section~\ref{sec:methode} applies them to the population graph.
+
+\paragraph{The Laplacian of a graph.} Consider a graph with $n$ nodes connected by weights $W(v,w) \geq 0$. The diagonal matrix $D$ contains the degrees $d_v = \sum_w W(v,w)$. The normalized Laplacian is the $n \times n$ matrix $L = I - D^{-1/2} W D^{-1/2}$, whose elements are
+\[
+  L(v,v) = 1, \qquad L(v,w) = -\frac{W(v,w)}{\sqrt{d_v d_w}} \quad (v \neq w).
+\]
+This matrix acts on a signal $x \in \R^{n}$, which associates a value with each node, producing
+\begin{equation}
+  (Lx)_v = x_v - \sum_{w \neq v} \frac{W(v,w)}{\sqrt{d_v d_w}}\, x_w .
+\end{equation}
+Multiplying by $L$ therefore amounts to comparing each node with a weighted sum of its immediate neighbors.
+
+\paragraph{Locality.} For two nodes $v$ and $w$, $(L^2)(v,w) = \sum_{u} L(v,u)\, L(u,w)$, with $u$ ranging over the $n$ nodes. A term in this sum is non-zero only if both of its factors are: $u$ is $v$ or a neighbor of $v$, and $w$ is $u$ or a neighbor of $u$. Thus, a path $v \to u \to w$ of at most two hops is necessary for the term to be non-zero. If none exists, $(L^2)(v,w) = 0$; the same reasoning applies if we repeat with $L^k = L^{k-1} L$. We thus obtain $(L^k)(v,w) = 0$ if $w$ is more than $k$ hops from $v$. As $(L^k x)_v = \sum_w (L^k)(v,w)\, x_w$, only nodes at most $k$ hops away need to be considered.
+
+\paragraph{The frequencies of a graph.} On an image, a convolution consists of multiplying each Fourier frequency by a gain. On a graph, frequencies are determined using the Laplacian. Since this matrix $L$ is symmetric, it decomposes into $L = U \Lambda U^\top$, where $U$ is an $n \times n$ matrix whose columns are orthonormal eigenvectors ($U^\top U = I$), and $\Lambda$ contains the eigenvalues on its diagonal. Expanding the expression and using $\sum_w W(v,w) = d_v$, we establish that
+\begin{equation}
+  x^\top L x = \tfrac12 \sum_{v,w} W(v,w) \Big(\frac{x_v}{\sqrt{d_v}} - \frac{x_w}{\sqrt{d_w}}\Big)^2 \;\geq\; 0 .
+\end{equation}
+This expression remains small when the signal exhibits little variation between strongly connected nodes. For an eigenvector $u$ associated with the eigenvalue $\lambda$, it takes the value $u^\top L u = \lambda$: the eigenvalues are nonnegative. An eigenvector with a small eigenvalue represents a ``smooth'' signal on the graph (low frequency); conversely, an eigenvector with a large eigenvalue varies strongly from one neighbor to the next (high frequency). The graph Fourier transform then corresponds to the change of basis $\hat x = U^\top x$.
+
+\paragraph{Spectral filter.} To filter a vector $x$, we first project it onto the basis of frequencies. We then apply a gain to each component, and return to the original space: $g(L)\,x = U\, g(\Lambda)\, U^\top x$, where $g(\Lambda)$ is a diagonal matrix. We call this process \emph{spectral convolution}, as the filter operates on the spectrum of $L$, that is, the set of its eigenvalues.
+
+\paragraph{Polynomial filter.} Since $U^\top U = I$, we have $L^2 = U \Lambda U^\top\, U \Lambda U^\top = U \Lambda^2 U^\top$, and we deduce that $L^k = U \Lambda^k U^\top$ for all $k$. If the gain is a polynomial, we thus obtain
+\[
+  \sum_k \theta_k L^k = U \Big(\sum_k \theta_k \Lambda^k\Big) U^\top .
+\]
+The filter is then obtained by multiplication with $L$, without determining $U$. By the locality property above, a polynomial of degree $K$ only connects nodes at most $K$ hops away.
+
+\paragraph{Graph convolutional networks.} Computing $U$ is expensive on a large graph, and an arbitrary gain can mix very distant nodes. Defferrard et al.~\cite{defferrard2016} therefore restrict the gain to a polynomial of the Laplacian, written in the Chebyshev basis: the filter is then computed by matrix products, without diagonalizing $L$, and it remains local. Its coefficients become the learned parameters of a graph convolutional layer. Kipf and Welling~\cite{kipf2017} simplify this layer by limiting it to degree 1 and apply it to the \emph{semi-supervised} classification of graph nodes: only a few nodes have a known label, for example scientific articles connected by their citations, and the model predicts those of the others. The paper uses the layer of Defferrard et al., with degree-3 polynomials, in the semi-supervised framework of Kipf and Welling (Section~\ref{sec:filtres}).
+
+\subsection{The paper's choices and their reasons}
+\label{sec:choix}
+
+The paper combines the two approaches: it keeps the features of each individual (family 1) while organizing them on a graph (family 2). Each of the authors' decisions aims to overcome one of the obstacles of the problem.
+\begin{itemize}
+  \item \emph{One node per subject, carrying its features.} According to the paper, a subject is akin to a pixel, while its connectivity vector plays the role of the light intensity. The population graph takes the place of the image grid. Classifying subjects then amounts to segmenting an image.
+  \item \emph{The data of Abraham et al.}: the authors reuse the same 871 subjects, the same preprocessing, the same type of features (the connectivity vector) and a 10-fold cross-validation, in order to compare against the state of the art. The paper states that this validation strategy is ``similar'' to that of Abraham et al., but the two protocols differ markedly (Section~\ref{sec:limites-eval}).
+  \item \emph{A selection of 2000 features} with a ridge classifier, to counter the high dimensionality~(i).
+  \item \emph{Site and sex on the edges.} The authors assume that subjects from the same site are more similar, due to protocol variations between sites; this is their response to the site effect~(ii). The weight of an edge is also multiplied by a measure of similarity between the subjects' connectomes. The authors justify this choice by the observation of distinct groups of connectomes, according to diagnosis, at some sites. Thus, subjects with close connectomes would be more likely to share the same diagnosis. Section~\ref{sec:graphe} evaluates this hypothesis. The inclusion of sex among the criteria is not explicitly justified for the ABIDE database.
+  \item \emph{Chebyshev filters of order $K = 3$} for graph convolutions. These filters limit their effect to neighboring subjects, which prevents mixing distant subjects.
+  \item \emph{Transductive semi-supervised learning}: test subjects are present from training onward, but their diagnosis stays hidden. The paper posits that label information propagates through the graph, under the assumption that strongly connected nodes exhibit more similarities.
+\end{itemize}
+Parisot et al. report an accuracy (the fraction of test subjects correctly classified) of 69.5\% on the ABIDE database, compared to 66.8\% for the state of the art. The paper mentions a ``significant ($p < 0.05$)'' improvement over a ridge classifier and a random graph, without specifying the statistical test used.
+
+The paper also evaluates the method on the ADNI database, for another task: predicting which of 540 patients with mild cognitive impairment will progress to Alzheimer's disease. The features are the volumes of 138 brain structures, segmented from anatomical MRIs, rather than connectivities. Each patient was followed over time, and each of their acquisitions becomes a node of the graph, for a total of 1675 nodes. The edges take into account sex and age, and two acquisitions from the same patient are connected by a high weight ($\lambda = 10$); all acquisitions from a patient remain in the same fold. The paper reports an accuracy of 77\%, a 10\% increase over a standard linear classifier.
+
+\subsection{What followed}
+
+According to Mueller et al.~\cite{mueller2024}, many methods have since been proposed to construct or learn these population graphs. However, these researchers challenge their usefulness: on various databases, including ABIDE, simple methods such as random forests or linear models rival graph neural networks. Daniel Rueckert, the last author of the 2017 paper, takes part in this reassessment.
+
+\subsection{Our approach}
+
+We seek to verify whether the reported improvement actually comes from the graph. Our contributions are as follows:
+\begin{itemize}
+  \item We reimplemented the entire method in PyTorch and verified it step by step by comparing it to the code provided by the authors\footnote{Code and results: \url{https://github.com/Lounes-KEBDI/population-gcn-reimpl}}.
+  \item We conducted four control experiments (E4 to E7), in addition to the two comparisons in the paper (E2 and E3), all evaluated with a statistical test suited to cross-validation.
+  \item An analysis of the graph's shape (density, distances, homophily) helps to understand why it contributes so little.
+\end{itemize}
+
+%======================================================================
+\section{The method explained}
+\label{sec:methode}
+
+Figure~\ref{fig:pipeline} describes the pipeline. When the paper leaves something out or its text disagrees with the code, we follow the authors' public code. The observed differences are detailed in Section~\ref{sec:ecarts}.
+
+\subsection{From connectomes to features}
+
+Like the paper, we use the \texttt{nilearn} library to retrieve the ABIDE data, preprocessed by the C-PAC pipeline~\cite{craddock2013}. For each participant, the pipeline provides the mean signal of 111 regions from the Harvard-Oxford atlas, that is, a $T \times 111$ matrix where $T$ represents the number of time points.
+
+We first estimate the correlation between the signals of each pair of regions. The paper speaks of Pearson correlations; like the authors' code, we chose the Ledoit-Wolf estimator, the default in \texttt{nilearn}, which slightly shrinks the correlations toward 0. The resulting correlation matrix is a $111 \times 111$ symmetric square matrix, with 1s on the diagonal. The useful information is in the triangle above the diagonal, that is, $(111^2 - 111)/2 = 6105$ values. We then apply the Fisher transform, $\operatorname{arctanh}$, which maps these values from $]-1, 1[$ to $\R$. This gives a matrix $X \in \R^{871 \times 6105}$.
+
+At each fold, feature selection is performed using only the training data. To do this, a ridge classifier is first trained on all columns. Then, the 100 columns with the smallest absolute coefficients are removed. This operation is repeated until only 2000 columns remain. This gives a matrix $X_\text{sel} \in \R^{871 \times 2000}$.
+
+\subsection{The population graph}
+
+Parisot et al. define an adjacency matrix $W$ that connects each pair of subjects $v \neq w$ with a weight given by Equation~\eqref{eq:graph}:
+\begin{equation}
+  W(v,w) = \operatorname{Sim}(v,w)\,\big(\delta_{\text{sex}}(v,w) + \delta_{\text{site}}(v,w)\big),
+  \label{eq:graph}
+\end{equation}
+where the function $\delta_\text{sex}(v,w)$ indicates whether the two subjects have the same sex: it takes the value 1 in this case, 0 otherwise (the same for the site). Depending on the number of shared criteria, the similarity is therefore multiplied by 0, 1 or 2.
+The paper mentions that $\operatorname{Sim}$ measures a ``correlation distance'', which is inappropriate since a distance increases when two subjects differ. In fact, their code uses a Gaussian kernel: $\operatorname{Sim}(v,w) = \exp\!\big(-d(v,w)^2 / 2\sigma^2\big)$, where $d(v,w) = 1 - \operatorname{corr}(x_v, x_w)$ is computed on the rows of $X_\text{sel}$. The parameter $\sigma$ is the mean of all these distances. The similarity $\operatorname{Sim}$ is always strictly positive (no threshold): $W(v,w) = 0$ only if the subjects $v$ and $w$ differ both in sex and in site. The structure of the graph is therefore unchanged from one fold to another, only its weights vary.
+
+\subsection{The Laplacian spreads information}
+\label{sec:laplacien}
+
+For the population graph, the Laplacian of Section~\ref{sec:outils} is an $871 \times 871$ matrix, and a signal $x \in \R^{871}$ associates a value with each subject, for example a column of $X_\text{sel}$. It is $L$ that introduces the graph into the model, and therefore the site and the sex; imaging, for its part, enters both through $X_\text{sel}$ and through $L$, via $\operatorname{Sim}$. A multiplication by $L$ compares each subject with its immediate neighbors; the following example shows how information flows when $L$ is applied several times.
+
+\paragraph{An example.} Consider three subjects on a line, A--B--C, with edge weights $W(A,B) = 2$ and $W(B,C) = 1$. The degrees of the nodes are $d_A = 2$, $d_B = 3$ and $d_C = 1$, which gives
+\[
+  L(A,B) = -\frac{2}{\sqrt{6}}, \qquad L(B,C) = -\frac{1}{\sqrt{3}}, \qquad L(A,C) = 0 .
+\]
+The value $L(A,C)$ is zero since A and C are not directly connected: a single multiplication by $L$ cannot pass information between them. The element $(L^2)(A,C)$ is obtained by multiplying row A of $L$ by column C:
+\begin{align*}
+  (L^2)(A,C) &= L(A,A)\,L(A,C) + L(A,B)\,L(B,C) + L(A,C)\,L(C,C) \\
+             &= 0 + \frac{2}{\sqrt{6}} \cdot \frac{1}{\sqrt{3}} + 0 \;=\; \frac{2}{\sqrt{18}} \;\approx\; 0.47 .
+\end{align*}
+The only non-zero term involves B, a neighbor of both A and C: it is the path A~$\to$~B~$\to$~C, two hops long. Thus, multiplying by $L$ twice passes information from A to C.
+
+\subsection{The Chebyshev layer}
+\label{sec:filtres}
+
+The two properties of polynomial filters (Section~\ref{sec:outils}), computation without $U$ and locality, are emphasized by the paper; the first is especially relevant for very large graphs, as with 871 subjects, computing $U$ is fast.
+
+\paragraph{Chebyshev basis.} To express the polynomials, the paper follows Defferrard et al.~\cite{defferrard2016} and uses Chebyshev polynomials, defined by $T_0(x) = 1$, $T_1(x) = x$ and $T_k(x) = 2x\,T_{k-1}(x) - T_{k-2}(x)$. These polynomials satisfy $T_k(\cos\theta) = \cos(k\theta)$, which keeps them in the interval $[-1, 1]$ for $x$ in $[-1, 1]$. The paper first brings the eigenvalues between $-1$ and $1$ by setting $\Lt = 2L/\lambda_{\max} - I$. Each $T_k(\Lt)$ remains a polynomial of degree $k$ in $L$ and thus preserves the $k$-hop property. A graph convolutional layer transforms the features $H \in \R^{871 \times F_\text{in}}$ into
+\begin{equation}
+  H' = \sum_{k=0}^{K} T_k(\Lt)\, H\, \Theta_k, \qquad \Theta_k \in \R^{F_\text{in} \times F_\text{out}} .
+  \label{eq:cheb}
+\end{equation}
+The only learned parameters are the matrices $\Theta_k$, shared by all nodes, just as a convolution filter applies identically to all pixels.
+
+\subsection{The network}
+
+Parisot et al. use a GCN with two Chebyshev polynomial layers of order $K = 3$, i.e., four terms $T_0$ to $T_3$~\eqref{eq:cheb}. The first layer ($2000 \to 16$) is followed by a ReLU activation, the second ($16 \to 2$) by a softmax for classification. A dropout rate of 0.3 precedes each layer, and the layers have no bias. Although the paper does not mention it, the code first divides each row of $X_\text{sel}$ by its sum, an operation from Kipf and Welling's code~\cite{kipf2017}. This preprocessing, designed for word counts, which are always positive, removes each subject's overall connectivity level here, even though some features may be negative. The ridge classifier receives $X_\text{sel}$ without this normalization, as in the authors' code. The loss combines the cross-entropy on the training subjects and a regularization term $5 \cdot 10^{-4} \times \tfrac12 \|\Theta^{(1)}\|^2$ on the weights of the first layer. The optimization uses Adam with a learning rate of 0.005, for 150 epochs. At each epoch, the network computes the output for the 871 subjects; at the end, it assigns to each test subject the most probable class. The authors indicate that these parameters were selected by grid search ``on the full database''.
+
+\subsection{Reimplementation and reproduction}
+\label{sec:repro}
+
+We reimplemented everything with PyTorch and scikit-learn~\cite{pedregosa2011}. As in the authors' code, we computed once per fold the four $871 \times 871$ matrices $T_k(\Lt)$, before combining them according to~\eqref{eq:cheb} by matrix multiplication. A training run takes about one second\footnote{The \texttt{ChebConv} layer of PyTorch Geometric is much too slow: its execution on our graph takes several minutes per training run, as it sends a message over each edge, in both directions, i.e., $2 \times 282{,}892 = 565{,}784$ messages of 2000 values per hop. The results nevertheless agree, up to rounding errors.}.
+
+We checked each step against the authors' code: 871 subjects in the same order, 10 stratified folds (each fold preserves the proportion of autistic subjects) created without shuffling, same features, same selection, same graph, same architecture and same loss function. The only intentional difference concerns the number of initializations: we average 10 (seeds 0 to 9), as in the paper, while the authors' code uses only one.
+
+We evaluate the overall accuracy (proportion of correctly classified subjects out of 871) and the AUC, averaged over the folds. The AUC represents the probability that an autistic subject has a higher score than a control subject, both drawn at random. It is 0.5 for chance and 1 for perfect ranking. The authors present their results only as box plots. We estimated their means from their Figure 2, to within about $\pm 0.2$ percentage points. For the GCN, our results reach 69.0\% and 0.748, while the figure indicates 69.6\% and 0.750 (69.5\% in the text). The ridge from the authors' code ($\alpha = 1$, default value, applied to $X_\text{sel}$) gives 66.1\% and 0.697, versus 65.3\% and 0.694. The GCN on a random graph of the same density provides 65.8\% and 0.715, versus 66.2\% and 0.720. Our AUC values differ by less than 0.01 from those of the paper, and our accuracies are within one percentage point (Figure~\ref{fig:boxplots}, black crosses). A detail indicates that our folds are indeed those of the paper: a fold of our ridge, fold 4, reaches 79.3\% and 0.886, which corresponds to the isolated point of the ridge on the paper's figure, around 0.80 and 0.90.
+
+A discrepancy remains. Our GCN model outperforms the ridge classifier by 2.9 percentage points, whereas the paper mentions about 4.1\% and its figure shows 4.3: our GCN is 0.6 percentage points below that of the authors, and our ridge is 0.8 percentage points above. In accuracy, the random graph and the ridge are also ranked in the reverse order of the paper, but within one percentage point of each other in both cases. In addition, the paper's text states that the random graph yields results that are ``equivalent or worse'' than the ridge. Yet its figure contradicts this: in its four panels, including ADNI, the random graph is never worse than the ridge, and it is markedly better in AUC on ABIDE (0.720 versus 0.694). We observe the same trend (0.715 versus 0.697).
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=\textwidth]{figures/fig2_abide.pdf}
+  \caption{Accuracy (a) and AUC (b) over the 10 folds, in the style of the paper's Figure~2. Each box contains 10 values, one per fold (for the GCNs, the mean of 10 initializations). The red dot indicates the mean over the folds, the black cross that of the paper for the three methods it compares.}
+  \label{fig:boxplots}
+\end{figure*}
+
+%======================================================================
+\section{Limitations and extensions}
+\label{sec:limites}
+
+Each question raised in this section is the subject of a separate experiment, on the same 10 folds.
+
+\subsection{The statistical test}
+
+\question{Test}{Is the advantage reported by the paper significant?}
+\etape{Why this question} The choice of test matters here: our 10 folds do not constitute 10 independent experiments. Two training sets share 696 or 697 of their 783 or 784 subjects: the 10 models therefore see almost identical data, and their results are not independent.
+\etape{Setup} Function \texttt{t\_test\_corrige} in script \texttt{summarize.py}. To compare a method to E1, we calculate for each fold the difference between their accuracies (or their AUCs), yielding $J = 10$ values with mean $\bar d$ and standard deviation $s$. The standard paired $t$-test computes $t = \bar d / \sqrt{s^2 / J}$ and compares it to 2.26, the 5\% critical value of Student's distribution with $J - 1 = 9$ degrees of freedom. However, this test assumes the independence of the 10 differences; without it, $s^2/J$ underestimates the variance of $\bar d$. Nadeau and Bengio~\cite{nadeau2003} propose a correction by replacing $1/J$ with $1/J + n_\text{test}/n_\text{train}$:
+\begin{equation}
+  t = \frac{\bar d}{\sqrt{\big(\frac{1}{J} + \frac{n_\text{test}}{n_\text{train}}\big)\, s^2}}, \qquad \frac{n_\text{test}}{n_\text{train}} \approx \frac{87}{784} \approx \frac{1}{9}.
+\end{equation}
+This modification multiplies the variance by a factor $(1/10 + 1/9)/(1/10) \approx 2.1$. In the case of a single cross-validation, as here, it remains an approximation, but a much more cautious one than the classical test.
+\etape{Result} Take the comparison made in the paper between the GCN (E1) and the ridge classifier (E3). Fold by fold, our accuracy differences are 1.4, 5.5, 5.4, $-6.1$, 7.6, 2.8, 0.3, 3.6, 3.0 and 5.4 percentage points. This yields a mean $\bar d = 2.88$ and a standard deviation $s = 3.82$. With the standard test, we obtain $t = 2.4 > 2.26$ and thus $p = 0.041$: this difference seems significant. After correction, however, we find $t = 1.6 < 2.26$ and $p = 0.135$: it is not.
+\etape{Conclusion} With the standard test, we would have confirmed the paper; with the corrected paired t-test, no significant gain appears over the ridge classifier. For the rest of the study, we adopt the latter test.
+\etape{What the test does not say} The phrase ``not significant'' indicates an absence of evidence, not an absence of effect. With only 10 folds, the power of this test is low: at 95\% confidence, an accuracy gap is only known to within 3.4 to 5.4 percentage points depending on the comparison (Table~\ref{tab:results}). Only a gap of about 4 points or more could therefore be detected, and the gain reported by the paper is at the limit of what a single cross-validation can detect. In addition, we perform 12 tests (6 comparisons, 2 measures), and the Holm correction leaves none significant. Finally, this variability comes from the folds, not the initializations: the overall accuracy of E1 ranges from 68.4 to 69.8\% depending on the seed used (standard deviation of 0.4 points), and we average over 10 of them.
+
+\begin{table*}[t]
+  \caption{Results on the 10 folds. Accuracy is the fraction of the 871 subjects correctly classified, AUC the mean over the folds; $\pm$ gives the standard deviation between the folds. The $\Delta$ is the difference E1~$-$~method, averaged over the folds; it is positive if the GCN outperforms the compared method, and its 95\% confidence interval is corrected. The $p$-value comes from a corrected paired $t$-test, without adjustment for multiple testing; with the Holm correction, the smallest becomes 0.36.}
+  \label{tab:results}
+  \small
+  \begin{tabular}{@{}llcccccc@{}}
+    \toprule
+     & Method & Accuracy (\%) & $\Delta$ accuracy [95\% CI] & $p$ & AUC & $\Delta$ AUC [95\% CI] & $p$ \\
+    \midrule
+    E1 & GCN, population graph & \textbf{69.0} $\pm$ 3.5 & -- & -- & \textbf{0.748} $\pm$ 0.043 & -- & -- \\
+    E2 & GCN, random graph & 65.8 $\pm$ 4.8 & 3.2 [$-$0.2, 6.5] & 0.060 & 0.715 $\pm$ 0.052 & 0.033 [0.004, 0.062] & 0.030 \\
+    E3 & Ridge, $\alpha = 1$ & 66.1 $\pm$ 5.8 & 2.9 [$-$1.1, 6.9] & 0.135 & 0.697 $\pm$ 0.080 & 0.051 [$-$0.005, 0.107] & 0.071 \\
+    E4 & Ridge, tuned $\alpha$ & 68.2 $\pm$ 4.2 & 0.8 [$-$2.8, 4.4] & 0.620 & 0.728 $\pm$ 0.069 & 0.020 [$-$0.030, 0.070] & 0.387 \\
+    E5 & GCN without graph & 67.1 $\pm$ 5.3 & 1.9 [$-$1.5, 5.3] & 0.239 & 0.733 $\pm$ 0.057 & 0.015 [$-$0.013, 0.043] & 0.261 \\
+    E6 & E4 + site and sex & 65.9 $\pm$ 6.1 & 3.1 [$-$2.3, 8.6] & 0.227 & 0.720 $\pm$ 0.071 & 0.029 [$-$0.027, 0.085] & 0.273 \\
+    E7 & E4 + site means & 66.5 $\pm$ 5.7 & 2.5 [$-$2.4, 7.5] & 0.277 & 0.721 $\pm$ 0.074 & 0.027 [$-$0.037, 0.091] & 0.358 \\
+    \bottomrule
+  \end{tabular}
+\end{table*}
+
+\subsection{Is the comparison fair?}
+
+Table~\ref{tab:results} presents the seven experiments performed. Among the comparisons in the table, only the AUC of the random graph (E2) shows a significant difference at the 5\% level, with the corrected test, but it does not survive the Holm correction.
+
+\question{E2}{Does the population graph perform better than a random graph?}
+\etape{Why this experiment} If the edges of the true graph carry useful information (site, sex, similarity), placing them at random should degrade the result. This is the control in the paper.
+\etape{Setup} Function \texttt{random\_graph}: we keep the 282,892 non-zero weights of the fold's population graph, then randomly redistribute them among the 378,885 possible pairs. This redistribution preserves the density and the values of the weights, but breaks the link with the site, sex or similarity. For each seed, a new graph is generated.
+\etape{Result} 65.8\% and 0.715, versus 69.0\% and 0.748 ($p = 0.060$ and $0.030$).
+\etape{Conclusion} The real graph outperforms the random graph, but this improvement is only significant for the AUC, and no longer after multiple testing correction. In addition, the random graph does worse than no graph at all (E5: 67.1\% and 0.733), although this difference is not significant ($p = 0.20$ and $0.09$). Mixing each subject with randomly chosen subjects could disrupt its features. This comparison therefore cannot show that the right graph improves the results: it may also reflect the fact that a bad graph degrades them. It is experiment E5 that isolates the contribution of the graph.
+
+\question{E4}{Does the ridge classifier only lose because its parameter is not tuned?}
+\etape{Why this experiment} The authors do not indicate the value of the regularization parameter $\alpha$, and their code keeps the default value $\alpha = 1$, while the GCN was tuned. If the gap disappears once $\alpha$ is adjusted, it came from the tuning, not the graph.
+\etape{Setup} Function \texttt{ridge\_tuned}: the value of $\alpha$ is chosen among 21 values, from $10^{-5}$ to $10^{5}$, by a 5-fold cross-validation performed within each training set, redoing feature selection each time (Appendix~\ref{ann:e4}).
+\etape{Result} 68.2\% and 0.728, versus 66.1\% and 0.697 with $\alpha = 1$.
+\etape{Conclusion} This adjustment reduces the gap with the GCN to 0.8 percentage points ($p = 0.62$), compared to 2.9 points initially. The ridge AUC improves by 0.031, and this time significantly ($p = 0.018$ between E4 and E3). A sizeable part of the reported advantage therefore came from poor tuning of the ridge.
+
+\question{E5}{Does the gain come from the graph or from the neural network?}
+\etape{Why this experiment} The GCN differs from the ridge classifier in two respects: it combines a two-layer nonlinear network with a graph. To separate their effects, we keep the network and remove the graph.
+\etape{Setup} Function \texttt{e5\_gcn\_no\_graph}: the model keeps the same architecture and learning protocol, but we replace the four matrices $T_k(\Lt)$ with the identity matrix $I$ ($871 \times 871$). The layer then reads $H' = H(\Theta_0 + \Theta_1 + \Theta_2 + \Theta_3)$. The prediction for an individual relies only on its own features, i.e., its row in $H$. We keep four identities rather than a single term, which trains poorly in 150 epochs (Appendix~\ref{ann:e5}): this is the closest control to E1.
+\etape{Result} 67.1\% and 0.733: the graph adds only 1.9 percentage points of accuracy and 0.015 of AUC ($p = 0.24$ and $0.26$).
+\etape{Conclusion} Without the graph, the network already closes a large part of the gap with the E3 ridge in AUC (0.036 out of 0.051), but only a third in accuracy (1.0 percentage point out of 2.9); the specific contribution of the graph is not significant, with a confidence interval ranging from $-1.5$ to $5.3$ percentage points.
+
+\question{E6}{Does the GCN perform better because it knows the site and sex?}
+\etape{Why this experiment} The GCN incorporates the site and sex through the graph, information that is absent from the ridge classifier. If this data were a decisive advantage, providing it directly to the ridge classifier should close the gap between the two methods.
+\etape{Setup} Function \texttt{e6\_ridge\_site\_sex}: we follow the same approach as for E4, but we enrich each subject with 20 columns dedicated to the site (1 for its site, 0 for the others) and one column for sex (0 for men, 1 for women), for a total of 2021 columns. These columns are added after feature selection, which therefore cannot eliminate them.
+\etape{Result} 65.9\% and 0.720 ($p = 0.23$ and $0.27$), less than E4 without these columns.
+\etape{Conclusion} Adding the site and sex does not benefit the ridge classifier; the decrease of 2.3 percentage points from E4 is not significant ($p = 0.20$). Two factors could explain this lack of effect. First, in a linear framework, a site column only modifies the intercept for subjects of that site: it does not compensate for a shift in the features, which is what E7 tests. Second, 190 subjects (21.8\%) are evaluated on a site absent from their training set: the column of this site is 0 for all training subjects, and the ridge classifier could not learn anything about it.
+
+\subsection{What does the graph really do?}
+\label{sec:graphe}
+
+\question{Graph analysis}{Does the graph have the right shape to help?}
+\etape{Why this analysis} The method relies on two assumptions. First, the filters applied have a limited range: a polynomial of degree $K$ (Section~\ref{sec:outils}) only affects subjects located at most $K$ hops away. This property only matters if $K$ hops are not enough to reach every subject. Second, the propagation of labels along edges assumes that these edges primarily connect subjects of the same diagnosis. This condition, referred to as \emph{homophily}, is also the reason given in the paper for introducing similarity (Section~\ref{sec:choix}).
+\etape{Setup} Script \texttt{analyse\_graph.py}, on the first fold's graph. We count the edges and each subject's neighbors, calculate the diameter (the largest number of hops separating two subjects along shortest paths), and measure the proportion of the total edge weight that connects two subjects with the same diagnosis. We compare it to the probability that two randomly drawn subjects have the same diagnosis, $(403 \cdot 402 + 468 \cdot 467) / (871 \cdot 870)$.
+\etape{Result} In this database, there are 727 men and 144 women. Most pairs therefore already share the same sex. Among all possible pairs, 25.3\% share no criterion, 68.9\% share one, and only 5.8\% share both. In total, the graph connects 282,892 of the 378,885 potential pairs, for a density of 74.7\%. Each subject has on average 650 neighbors (from 150 to 762). The diameter of the graph is 2. Finally, 50.4\% of the edge weight connects subjects sharing the same diagnosis, compared to 50.2\% for two randomly drawn subjects.
+\etape{Conclusion} Neither assumption holds for ABIDE. The diameter of 2 and the parameter $K = 3$ allow each layer to integrate all 871 subjects, making the filters non-local. In addition, on average, two connected subjects do not share the same diagnosis more often than two randomly drawn subjects. This overall observation does not rule out the homophily within some sites that the paper invokes, but it makes a gain from label propagation along the edges unlikely.
+
+\question{E7}{Does the graph only serve to compute site averages?}
+\etape{Why this experiment} When two subjects come from the same site, their link in the graph is strengthened by $\delta_\text{site}$. Each convolution layer thus mixes each subject a little more with those from their site. The improvement of the GCN could result from this site average, which would mitigate the site effect. Under this hypothesis, directly providing the ridge with the site average of each subject should produce a comparable gain.
+\etape{Setup} Function \texttt{e7\_ridge\_site\_mean}: for each site, we compute the average of the 2000 features over all its subjects, including test subjects. This average, computed without considering the labels (like the GCN, which sees the features of test subjects), is appended to the features of each individual, resulting in a matrix of dimension $871 \times 4000$. We then follow the procedure of E4. A linear model can thus exploit $x - m$, the deviation of a subject from the average $m$ of their site, to neutralize the average site effect.
+\etape{Result} 66.5\% and 0.721 ($p = 0.28$ and $0.36$), no better than E4.
+\etape{Conclusion} The experiment does not validate this hypothesis, at least for a linear model.
+
+\subsection{Limitations of the evaluation}
+\label{sec:limites-eval}
+
+\paragraph{A state of the art measured differently.} The score of 66.8\% that the paper takes as a reference comes from another protocol: the inter-site configuration of Abraham et al., with another atlas and another connectivity measure (Section~\ref{sec:avant}). The paper's protocol, which partially groups the folds by site, lies between their two configurations. The comparison between 69.5\% and 66.8\% therefore compares two distinct protocols. In fact, our tuned ridge from E4 (68.2\%) already exceeds this ``state of the art'' with the GCN's features.
+
+\paragraph{Folds grouped by site.} The folds are built sequentially, following the order of the database: a test fold includes only 1 to 5 of the 20 available sites, and 21.8\% of the subjects are evaluated on a site not present in their training set. The performance of the GCN varies greatly depending on the folds, ranging from 64 to 75\% accuracy (Figure~\ref{fig:boxplots}), which further weakens the power of the test. With a single partition, one cannot separate the effect of the method from that of the data split.
+
+\paragraph{A transductive framework.} The test subjects' features enter the graph construction, through $\operatorname{Sim}$ and its parameter $\sigma$. To classify a new subject, one must therefore reconstruct the graph with updated values of $\sigma$, $\lambda_{\max}$ and $T_k(\Lt)$. Since the weights $\Theta_k$ are independent of the nodes, one could keep the learned network and perform only a forward pass, but nothing guarantees that it still performs well: neither the paper nor our experiments have checked this. The authors describe this particularity as an advantage, but it makes the method poorly suited to a clinical context, where patients arrive one at a time.
+
+\paragraph{Settings chosen on the whole database.} The paper tunes its GCN on all 871 subjects, test folds included, while the ridge classifier keeps its default parameters. This asymmetry favors the GCN. We did not change these settings: our accuracy of 69.0\% may therefore also be optimistic, and E5 uses settings chosen for the version with the population graph.
+
+\paragraph{Discrepancies between the paper and the code.}\label{sec:ecarts} The paper mentions Pearson correlations and a ``correlation distance,'' while the code uses the Ledoit-Wolf estimator and a Gaussian similarity. The text describes a ``sparse'' graph, even though its density is 75\%. It does not mention the division of the features by their sum. The paper specifies neither the statistical test, nor the value of $\alpha$ for the ridge, nor how the weights are placed in the random graph, nor the number of hidden units. The test fold also serves as a validation set in the code, with no impact here, as early stopping never activates in 150 epochs. Finally, the paper's text contradicts its own figure regarding the random graph (Section~\ref{sec:repro}). These inaccuracies do not affect the main result, but they make reproduction impossible without the code.
+
+%======================================================================
+\section{Conclusion and future work}
+
+Our reproduction of Parisot et al. on ABIDE gives 69.0\% accuracy versus 69.5\%, and AUCs within 0.01 of those in the paper for the three compared methods. However, once the comparisons are balanced and the statistical test is adjusted, nothing demonstrates the benefit of the population graph any longer. A properly parameterized ridge classifier (68.2\%) and the same network without a graph (67.1\%) do not significantly differ from the GCN, and only a random graph yields a lower AUC, without this difference surviving a correction for multiple tests. Although our protocol cannot rule out a gain of a few percentage points, the structure of the graph makes this scenario unlikely. Almost complete and of diameter 2, the graph turns theoretically local filters into global operators, and its edges do not reflect the diagnoses. These observations agree with the conclusions of Mueller et al.~\cite{mueller2024} and add an explanation based on the structure of the graph.
+
+Despite these criticisms, the paper has real merits. Its public code enabled us to reproduce it, even recovering its folds. Using a random graph as a control is a good idea, even if it is not enough to isolate the effect of the graph. And the idea of placing subjects on a graph has opened up an entire literature. Finally, we note that our conclusions only hold for ABIDE: in the case of ADNI, edges of weight $\lambda$ connect visits from the same subject, all sharing the same diagnosis, which makes the graph homophilic by construction.
+
+Our study also has its limitations: one database, one fold split, and GCN parameters copied from the paper. Several directions could extend it. (i) Analyze the spectrum of the Laplacian: for a complete graph, the normalized Laplacian has only two eigenvalues, 0 and $n/(n-1)$. We assume that our graph, at 75\% density, has a similar spectrum, with a few isolated eigenvalues, related to sex and sites, the others concentrating around 1. A polynomial filter could then really distinguish only these few directions, which correspond roughly to the site and sex means, which would explain the similarity between the GCN and E5. (ii) Separate the effect of $\operatorname{Sim}$ from that of the site and sex, by training the GCN on a graph that keeps only one of the two. (iii) Give the E5 model the site means, a nonlinear version of E7. (iv) Evaluate the method by setting aside entire sites, as Abraham et al. do, and repeating the cross-validation with different shuffles. (v) Build sparser graphs, for example by keeping for each subject only their nearest neighbors, in order to make the filters more localized. (vi) Extend this study to ADNI, by comparing the GCN to a ridge whose predictions are averaged over the visits of each subject.
+
+\bibliographystyle{ACM-Reference-Format}
+\bibliography{references}
+
+\appendix
+\section{Tuning $\alpha$ in E4}
+\label{ann:e4}
+
+For each fold, we divide the training data into 5 fractions. For each fraction, we repeat the selection of the 2000 features on the other 4 fractions, then we train a ridge classifier for 21 values of $\alpha$ ranging from $10^{-5}$ to $10^{5}$. The value of $\alpha$ that offers the best average accuracy on the held-out fractions is kept, and the model is retrained on the entire training data before being tested. Feature selection is systematically repeated, as it relies on the labels. Without this precaution, cross-validation would be too optimistic.
+
+\section{Why E5 uses four identities}
+\label{ann:e5}
+
+With the identity in place of each $T_k(\Lt)$, four terms $H\Theta_k$ and a single term $H\Theta$ represent the same functions, but they do not train in the same way. The four matrices $\Theta_k$ receive almost the same gradient (only the $\ell_2$ penalty differs), which leads Adam to apply almost identical updates to them. Unlike the case where only one term is used, their sum thus evolves about 4 times faster. Its $\ell_2$ penalty is also about 4 times lower, and its initialization 2 times larger. This is probably the reason why the version with a single term trains poorly in 150 epochs.
+
+\end{document}
